@@ -52,3 +52,5 @@ e2e/**/*-snapshots/
 # OS files
 Thumbs.db
 .DS_Store
+_recon/*.db
+_recon/*.xlsx
