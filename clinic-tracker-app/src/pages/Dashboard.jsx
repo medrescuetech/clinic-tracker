@@ -39,8 +39,15 @@ const Dashboard = () => {
   const [completedTests, setCompletedTests] = useState([]);
   const [loadingAOD, setLoadingAOD] = useState(false);
 
+  // SDS chemical register state
+  const [sdsSummary, setSdsSummary] = useState(null);
+
   useEffect(() => {
     loadDashboard();
+    fetch('/api/chemicals/reports/summary')
+      .then(r => r.ok ? r.json() : null)
+      .then(setSdsSummary)
+      .catch(() => {});
   }, []);
   
   useEffect(() => {
@@ -197,7 +204,7 @@ const Dashboard = () => {
       </div>
 
       {/* Stats Grid */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
         <Link to="/tests" className="bg-white rounded-xl shadow-sm border p-4 hover:shadow-md transition-shadow">
           <div className="flex items-center justify-between mb-2">
             <ClipboardList className="w-5 h-5 text-blue-500" />
@@ -226,7 +233,26 @@ const Dashboard = () => {
           <p className="text-2xl font-bold text-gray-900">{data?.scheduledToday || 0}</p>
           <p className="text-sm text-gray-500">Scheduled Today</p>
         </Link>
+        <Link to="/sds" className={`rounded-xl shadow-sm border p-4 hover:shadow-md transition-shadow ${sdsSummary?.overdue > 0 ? 'bg-red-50 border-red-200' : 'bg-white'}`}>
+          <div className="flex items-center justify-between mb-2">
+            <AlertTriangle className={`w-5 h-5 ${sdsSummary?.overdue > 0 ? 'text-red-600' : 'text-gray-400'}`} />
+          </div>
+          <p className={`text-2xl font-bold ${sdsSummary?.overdue > 0 ? 'text-red-600' : 'text-gray-900'}`}>{sdsSummary?.overdue ?? '—'}</p>
+          <p className="text-sm text-gray-500">SDS Reviews Overdue</p>
+        </Link>
       </div>
+
+      {sdsSummary?.overdue > 0 && (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-4 mb-6 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-red-600" />
+            <p className="text-sm text-red-800">
+              <span className="font-semibold">{sdsSummary.overdue} SDS review{sdsSummary.overdue === 1 ? '' : 's'}</span> {sdsSummary.overdue === 1 ? 'is' : 'are'} overdue in the chemical register.
+            </p>
+          </div>
+          <Link to="/sds" className="text-sm font-medium text-red-700 hover:underline">Review in SDS Manager</Link>
+        </div>
+      )}
 
       {/* Reviews Calendar Widget */}
       <div className="bg-white rounded-xl shadow-sm border mb-6">

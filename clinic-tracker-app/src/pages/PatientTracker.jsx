@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Stethoscope, Plus, Search, Loader2, X, Eye, EyeOff, Pencil, Trash2, Calendar, Clock, ChevronLeft, ChevronRight, Trash } from 'lucide-react';
+import { Stethoscope, Plus, Search, Loader2, X, Eye, EyeOff, Pencil, Trash2, Calendar, Clock, ChevronLeft, ChevronRight, Trash, BarChart3 } from 'lucide-react';
 import api from '../services/api';
 import { useApp } from '../context/AppContext';
 import { format, subDays, addDays, parseISO, isSameDay } from 'date-fns';
@@ -159,6 +159,15 @@ const PatientTracker = () => {
           <Calendar size={14} className={activeTab === 'reviews' ? 'text-teal-600' : ''} />
           Reviews Calendar
         </button>
+        <button 
+          onClick={() => setActiveTab('weekly')}
+          className={`flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+            activeTab === 'weekly' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'
+          }`}
+        >
+          <BarChart3 size={14} className={activeTab === 'weekly' ? 'text-indigo-600' : ''} />
+          Weekly Summary
+        </button>
       </div>
 
       {activeTab === 'events' ? (
@@ -192,8 +201,100 @@ const PatientTracker = () => {
           loadData={loadData}
           cfg={cfg}
         />
-      ) : (
+      ) : activeTab === 'reviews' ? (
         <ReviewsCalendarTab />
+      ) : (
+        <WeeklySummaryTab />
+      )}
+    </div>
+  );
+};
+
+const WeeklySummaryTab = () => {
+  const [weekOf, setWeekOf] = useState(new Date());
+  const [report, setReport] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    setLoading(true);
+    fetch(`/api/reports/patient-weekly?date=${format(weekOf, 'yyyy-MM-dd')}`)
+      .then(r => r.ok ? r.json() : null)
+      .then(setReport)
+      .catch(() => setReport(null))
+      .finally(() => setLoading(false));
+  }, [weekOf]);
+
+  const stat = (label, value, color) => (
+    <div className="bg-white rounded-xl border p-4">
+      <p className={`text-3xl font-bold ${color}`}>{value}</p>
+      <p className="text-sm text-gray-500">{label}</p>
+    </div>
+  );
+
+  const table = (title, rows, keyName) => (
+    <div className="bg-white rounded-xl border p-4">
+      <h3 className="font-semibold text-gray-800 mb-3">{title}</h3>
+      {!rows?.length ? (
+        <p className="text-sm text-gray-400">No data</p>
+      ) : (
+        <table className="w-full text-sm">
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={i} className="border-b last:border-0">
+                <td className="py-1.5 text-gray-600">{r[keyName]}</td>
+                <td className="py-1.5 text-right font-medium text-gray-900">{r.Count}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+
+  const wrTotal = report?.wrNwr?.filter(r => r.WrNwr.startsWith('WR')).reduce((s, r) => s + r.Count, 0) || 0;
+  const nwrTotal = (report?.total || 0) - wrTotal;
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-5">
+        <button onClick={() => setWeekOf(d => subDays(d, 7))} className="p-2 hover:bg-gray-100 rounded-lg">
+          <ChevronLeft className="w-5 h-5 text-gray-600" />
+        </button>
+        <div className="text-center">
+          <p className="font-semibold text-gray-900">
+            {report ? `${format(new Date(report.startDate + 'T00:00:00'), 'dd MMM')} – ${format(new Date(report.endDate + 'T00:00:00'), 'dd MMM yyyy')}` : 'Loading…'}
+          </p>
+          <p className="text-xs text-gray-500">Week (Mon–Sun)</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button onClick={() => setWeekOf(new Date())} className="px-3 py-1.5 text-sm border border-gray-200 rounded-lg hover:bg-gray-50">
+            This Week
+          </button>
+          <button onClick={() => setWeekOf(d => addDays(d, 7))} className="p-2 hover:bg-gray-100 rounded-lg">
+            <ChevronRight className="w-5 h-5 text-gray-600" />
+          </button>
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="p-12 text-center"><Loader2 className="w-8 h-8 animate-spin text-blue-600 mx-auto" /></div>
+      ) : !report ? (
+        <div className="p-12 text-center text-gray-400">Failed to load weekly summary</div>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+            {stat('Total Presentations', report.total, 'text-blue-600')}
+            {stat('Work Related', wrTotal, 'text-amber-600')}
+            {stat('Non-Work Related', nwrTotal, 'text-blue-500')}
+            {stat('ED Referrals', report.edReferrals, 'text-red-600')}
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {table('Presentations by Day', report.byDay, 'EventDate')}
+            {table('WR/NWR Breakdown', report.wrNwr, 'WrNwr')}
+            {table('Referrals', report.referrals, 'Referral')}
+            {table('Injury Types', report.byInjuryType, 'InjuryType')}
+          </div>
+        </>
       )}
     </div>
   );

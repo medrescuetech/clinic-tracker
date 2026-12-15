@@ -33,6 +33,10 @@ const SDSManager = () => {
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [uploadType, setUploadType] = useState(null); // 'sds' | 'photo'
   const [uploadChemicalId, setUploadChemicalId] = useState(null);
+  const [showBulkModal, setShowBulkModal] = useState(false);
+  const [bulkFiles, setBulkFiles] = useState([]);
+  const [bulkResults, setBulkResults] = useState(null);
+  const [bulkUploading, setBulkUploading] = useState(false);
 
   // Form state
   const [formData, setFormData] = useState({});
@@ -178,6 +182,29 @@ const SDSManager = () => {
     }
   };
 
+  const handleBulkUpload = async (e) => {
+    e.preventDefault();
+    if (!bulkFiles.length) return;
+    const form = new FormData();
+    bulkFiles.forEach(f => form.append('files', f));
+    setBulkUploading(true);
+    setBulkResults(null);
+    try {
+      const res = await fetch(`${API_BASE}/chemicals/bulk-upload`, {
+        method: 'POST',
+        headers: { 'X-Admin-Token': ADMIN_TOKEN() || '' },
+        body: form
+      });
+      if (!res.ok) throw new Error(await res.text());
+      setBulkResults(await res.json());
+      fetchData();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setBulkUploading(false);
+    }
+  };
+
   const isOverdue = (date) => date && isPast(parseISO(date));
 
   // Report View
@@ -277,6 +304,10 @@ const SDSManager = () => {
         <div className="flex gap-2">
           <button onClick={() => setViewMode('report')} className="btn-secondary flex items-center gap-2">
             <BarChart3 className="w-4 h-4" /> Reports
+          </button>
+          <button onClick={() => { setShowBulkModal(true); setBulkFiles([]); setBulkResults(null); }}
+            className="btn-secondary flex items-center gap-2">
+            <Upload className="w-4 h-4" /> Bulk Upload
           </button>
           <button onClick={() => handleOpenModal()} className="btn-primary flex items-center gap-2">
             <Plus className="w-4 h-4" /> Add Chemical
@@ -663,6 +694,60 @@ const SDSManager = () => {
                   Cancel
                 </button>
                 <button type="submit" className="btn-primary">Upload</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Upload Modal */}
+      {showBulkModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-lg p-6 w-full max-w-lg max-h-[80vh] overflow-y-auto">
+            <div className="flex justify-between items-center mb-4">
+              <h3 className="text-lg font-semibold">Bulk Upload SDS / Photos</h3>
+              <button onClick={() => setShowBulkModal(false)}><X className="w-5 h-5" /></button>
+            </div>
+            <p className="text-sm text-gray-600 mb-4">
+              Files are matched to chemicals by code — name each file starting with the chemical code,
+              e.g. <code className="bg-gray-100 px-1 rounded">HC001.pdf</code> or <code className="bg-gray-100 px-1 rounded">HC001 - cleaner.pdf</code>.
+              PDFs are saved as SDS documents; images as photos.
+            </p>
+            <form onSubmit={handleBulkUpload}>
+              <input
+                type="file"
+                multiple
+                accept=".pdf,image/*"
+                onChange={(e) => setBulkFiles(Array.from(e.target.files))}
+                className="w-full mb-4"
+              />
+              {bulkFiles.length > 0 && (
+                <p className="text-sm text-gray-500 mb-3">{bulkFiles.length} file(s) selected</p>
+              )}
+              {bulkResults && (
+                <div className="mb-4 text-sm">
+                  <p className="font-medium mb-2">
+                    {bulkResults.uploaded} uploaded · {bulkResults.skipped} skipped
+                  </p>
+                  <ul className="max-h-48 overflow-y-auto border rounded divide-y">
+                    {bulkResults.results.map((r, i) => (
+                      <li key={i} className={`px-3 py-1.5 flex justify-between ${r.status === 'uploaded' ? 'text-green-700' : 'text-amber-700'}`}>
+                        <span className="truncate">{r.file}</span>
+                        <span className="ml-2 whitespace-nowrap">
+                          {r.status === 'uploaded' ? `${r.chemical} (${r.type})` : r.reason}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setShowBulkModal(false)} className="btn-secondary">
+                  Close
+                </button>
+                <button type="submit" className="btn-primary" disabled={!bulkFiles.length || bulkUploading}>
+                  {bulkUploading ? 'Uploading…' : 'Upload'}
+                </button>
               </div>
             </form>
           </div>

@@ -1,16 +1,14 @@
 {
-  "version": "1.2.0",
-  "buildDate": "2026-08-27",
+  "version": "1.3.0",
+  "buildDate": "2026-12-15",
   "downloadUrl": "https://your-clinic-website.com/downloads/aod-tracker-server-setup.exe",
   "releaseNotes": "https://your-clinic-website.com/changelog",
   "updateInstructions": "Run UPDATE.bat or download and run the new installer. Your database will be preserved.",
   "changes": [
-    "SDS Manager: Complete chemical register with Safety Data Sheets, photos, and reporting.",
-    "SDS Manager: Excel import for existing chemical registers (node import-sds.js).",
-    "SDS Manager: Overdue SDS review warnings and compliance reporting.",
-    "Admin: Excel import for AOD Tracker and Patient Tracker (idempotent — re-import is safe, duplicates skipped).",
-    "Admin: Bulk Edit tab to view/search/edit/delete AOD tests, patient events, workers and employers.",
-    "Safety: automatic database backup before every import and bulk change.",
-    "Backups: scheduled automatic backups (BACKUP_INTERVAL_HOURS) with retention (BACKUP_KEEP)."
+    "Quarterly Report: AOD contractor report generator matching the Excel format (Random / Pre-Employment / Cause / Post Incident / Other) with copy-to-clipboard and print view.",
+    "Settings: expanded preferences including font size and medication integration.",
+    "Medication integration for confirmatory result review workflow.",
+    "Data: DOB cleanup — records with guessed 1-Jan DOBs set to NULL.",
+    "Repo: consolidated under medrescuetech/clinic-tracker."
   ]
 }

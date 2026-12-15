@@ -1,7 +1,7 @@
 # Clinic Tracker — TODO & Project Status
 
-> **Current version:** 1.2.0 · **Last updated:** 2026-09-27
-> **Repo:** https://github.com/agillam69/aod-tracker-app
+> **Current version:** 1.3.0 · **Last updated:** 2026-12-15
+> **Repo:** https://github.com/medrescuetech/clinic-tracker
 > **Active folder:** `clinic-tracker-app/`
 
 ---
@@ -109,20 +109,20 @@ All-in-one clinic management system covering AOD testing, patient tracking, trai
 
 ### High Priority
 
-- [ ] **Version bump to 1.3.0** — Increment version for all changes since 1.2.0 (quarterly report, settings expansion, medication integration, DOB cleanup)
+- [x] **Version bump to 1.3.0** — Increment version for all changes since 1.2.0 (quarterly report, settings expansion, medication integration, DOB cleanup)
 - [ ] **Rebuild installer** — Recompile electron-launcher after version bump
-- [ ] **Git sync** — Push all current local changes to `aod-tracker-app` repo
-- [ ] **Archive/delete other GitHub repos** — `aod-tracker` and `Clinic-Tracker` repos are stale; archive or delete to avoid confusion
+- [x] **Git sync** — Repo moved/renamed to `medrescuetech/clinic-tracker`; remote updated locally
+- [x] **Archive/delete other GitHub repos** — Renamed repo to `clinic-tracker` under `medrescuetech` org
 
 ### Medium Priority
 
-- [ ] **Quarterly report — Excel export** — Add direct `.xlsx` download button matching the contractor report template format (currently copy-paste only)
-- [ ] **Quarterly report — date range validation** — Warn if selected quarter has no data
-- [ ] **SDS Manager — bulk photo/SDS upload** — Allow batch upload of PDF/photo files matched by chemical code
-- [ ] **SDS Manager — expiry notifications** — Dashboard widget or email alert for upcoming SDS reviews
-- [ ] **Patient Tracker — weekly report** — Auto-generate weekly summary (total presentations, WR/NWR breakdown, ED referrals)
-- [ ] **Move SQLite DB out of OneDrive** — Configure `DB_PATH` to a local folder to prevent cloud sync conflicts
-- [ ] **Test suite** — Playwright E2E tests exist but need updating for new features (SDS, Quarterly, Settings)
+- [x] **Quarterly report — Excel export** — "Contractor Template (.xlsx)" and "Export Data (.xlsx)" buttons added to Quarterly Report page
+- [x] **Quarterly report — date range validation** — Amber warning banner shown when selected quarter has no test data
+- [x] **SDS Manager — bulk photo/SDS upload** — `POST /api/chemicals/bulk-upload` + Bulk Upload modal; files matched by chemical code prefix (e.g. `HC001.pdf`)
+- [x] **SDS Manager — expiry notifications** — Dashboard "SDS Reviews Overdue" stat card + red banner when overdue > 0
+- [x] **Patient Tracker — weekly report** — `GET /api/reports/patient-weekly` + Weekly Summary tab (totals, WR/NWR, referrals, ED referrals, by-day, injury types)
+- [ ] **Move SQLite DB out of OneDrive** — `DB_PATH` in `.env` now points to the correct `clinic-tracker-app` path, but still inside OneDrive. To fully resolve: copy `server/database/aod_tracker.db` (plus `-shm`/`-wal`) to a local folder and update `DB_PATH`
+- [x] **Test suite** — Added `e2e/14-new-features.spec.ts` covering quarterly export, empty-quarter warning, weekly summary, SDS bulk upload, dashboard widget
 
 ### Low Priority / Nice-to-Have
 

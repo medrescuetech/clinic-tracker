@@ -165,7 +165,7 @@ let SERVER_URL = `http://localhost:${SERVER_PORT}`;
 const MAX_PORT_RETRIES = 3;
 
 // Version info
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const UPDATE_CHECK_URL = process.env.UPDATE_URL || null; // Set this to check for updates
 
 // Update handling

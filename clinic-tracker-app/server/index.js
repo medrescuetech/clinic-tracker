@@ -1143,7 +1143,7 @@ app.get('/api/health', (req, res) => {
   res.json({ 
     status: 'ok', 
     timestamp: new Date().toISOString(),
-    version: '1.2.0'
+    version: '1.3.0'
   });
 });
 
@@ -9056,6 +9056,58 @@ app.get('/api/reports/patient-nwr-class', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Patient Weekly Summary — total presentations, WR/NWR breakdown, referrals (incl. ED)
+// Query: ?date=YYYY-MM-DD (any day in the week; defaults to today). Week runs Mon–Sun.
+app.get('/api/reports/patient-weekly', (req, res) => {
+  try {
+    const base = req.query.date ? new Date(req.query.date) : new Date();
+    if (isNaN(base)) return res.status(400).json({ error: 'Invalid date' });
+    const day = (base.getDay() + 6) % 7; // Monday = 0
+    const monday = new Date(base); monday.setDate(base.getDate() - day);
+    const sunday = new Date(monday); sunday.setDate(monday.getDate() + 6);
+    const fmtD = (d) => d.toISOString().slice(0, 10);
+    const startDate = fmtD(monday), endDate = fmtD(sunday);
+
+    const total = queryOne(`SELECT COUNT(*) as c FROM PatientEvent WHERE EventDate BETWEEN ? AND ?`, [startDate, endDate])?.c || 0;
+
+    const wrNwr = query(`
+      SELECT COALESCE(NULLIF(WrNwr,''), 'Unspecified') as WrNwr, COUNT(*) as Count
+      FROM PatientEvent WHERE EventDate BETWEEN ? AND ?
+      GROUP BY WrNwr ORDER BY Count DESC`, [startDate, endDate]);
+
+    const byDay = query(`
+      SELECT EventDate, COUNT(*) as Count FROM PatientEvent
+      WHERE EventDate BETWEEN ? AND ? GROUP BY EventDate ORDER BY EventDate`, [startDate, endDate]);
+
+    const referrals = query(`
+      SELECT COALESCE(NULLIF(Referral,''), 'None') as Referral, COUNT(*) as Count
+      FROM PatientEvent WHERE EventDate BETWEEN ? AND ?
+      GROUP BY Referral ORDER BY Count DESC`, [startDate, endDate]);
+
+    const edReferrals = queryOne(`
+      SELECT COUNT(*) as c FROM PatientEvent
+      WHERE EventDate BETWEEN ? AND ?
+        AND (Referral LIKE '%ED%' OR Referral LIKE '%Emergency%' OR Referral LIKE '%Hospital%')`,
+      [startDate, endDate])?.c || 0;
+
+    const byInjuryType = query(`
+      SELECT COALESCE(NULLIF(InjuryType,''), 'Unspecified') as InjuryType, COUNT(*) as Count
+      FROM PatientEvent WHERE EventDate BETWEEN ? AND ?
+      GROUP BY InjuryType ORDER BY Count DESC`, [startDate, endDate]);
+
+    res.json({
+      report: 'Patient_Weekly_Summary',
+      startDate, endDate,
+      total,
+      wrNwr,
+      byDay,
+      referrals,
+      edReferrals,
+      byInjuryType
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // 5. WR_Injury_Outcome â€” Return To Work outcomes
 app.get('/api/reports/wr-injury-outcome', (req, res) => {
   try {
@@ -10874,6 +10926,54 @@ app.post('/api/chemicals/:id/photo', adminAuth, pdfUpload.single('file'), (req, 
       [req.file.originalname, relPath, req.params.id]);
     logAudit(null, 'UPLOAD_PHOTO', 'Chemical', req.params.id, `Uploaded photo: ${req.file.originalname}`);
     res.json({ filename: req.file.originalname, path: relPath });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/chemicals/bulk-upload - Bulk upload SDS PDFs / photos matched by chemical code
+// Filenames should start with the chemical Code (e.g. "HC001.pdf" or "HC001 - product.pdf")
+app.post('/api/chemicals/bulk-upload', adminAuth, pdfUpload.array('files', 200), (req, res) => {
+  try {
+    const files = req.files || [];
+    if (!files.length) return res.status(400).json({ error: 'No files uploaded' });
+
+    const chemicals = query('SELECT ChemicalID, Code FROM Chemical');
+    const byCode = new Map(chemicals.map(c => [String(c.Code).toLowerCase(), c]));
+
+    const results = [];
+    for (const file of files) {
+      const stem = file.originalname.replace(/\.[^.]+$/, '');
+      const code = stem.split(/[\s\-_]+/)[0].toLowerCase();
+      const chem = byCode.get(code);
+      if (!chem) {
+        try { unlinkSync(file.path); } catch {}
+        results.push({ file: file.originalname, status: 'skipped', reason: 'No chemical code match' });
+        continue;
+      }
+      const isPdf = file.originalname.toLowerCase().endsWith('.pdf');
+      const ext = extname(file.originalname) || (isPdf ? '.pdf' : '.jpg');
+      const prefix = isPdf ? 'SDS' : 'CHEM';
+      const filename = `${prefix}_${chem.ChemicalID}_${Date.now()}${ext}`;
+      renameSync(file.path, join(TEST_DOCS_DIR, filename));
+      const relPath = `/uploads/${filename}`;
+      if (isPdf) {
+        run('UPDATE Chemical SET SDSFileName=?, SDSPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
+          [file.originalname, relPath, chem.ChemicalID]);
+      } else {
+        run('UPDATE Chemical SET PhotoFileName=?, PhotoPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
+          [file.originalname, relPath, chem.ChemicalID]);
+      }
+      logAudit(null, isPdf ? 'UPLOAD_SDS' : 'UPLOAD_PHOTO', 'Chemical', chem.ChemicalID,
+        `Bulk uploaded ${file.originalname} for ${chem.Code}`);
+      results.push({ file: file.originalname, status: 'uploaded', chemical: chem.Code, type: isPdf ? 'sds' : 'photo' });
+    }
+
+    res.json({
+      uploaded: results.filter(r => r.status === 'uploaded').length,
+      skipped: results.filter(r => r.status === 'skipped').length,
+      results
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

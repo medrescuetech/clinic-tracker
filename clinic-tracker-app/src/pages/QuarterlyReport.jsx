@@ -69,6 +69,29 @@ export default function QuarterlyReport() {
 
   const handlePrint = () => window.print();
 
+  const downloadXlsx = async (path, fallbackName) => {
+    const res = await fetch(`${API_BASE}${path}`);
+    if (!res.ok) throw new Error(await res.text());
+    const blob = await res.blob();
+    const match = /filename="?([^";]+)"?/i.exec(res.headers.get('content-disposition') || '');
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = match?.[1] || fallbackName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  };
+
+  const handleExportData = () =>
+    downloadXlsx(`/reports/quarterly.xlsx?year=${year}&quarter=${quarter}`, `Quarterly_AOD_Report_${quarter}_${year}.xlsx`)
+      .catch(e => setError(e.message));
+
+  const handleExportTemplate = () =>
+    downloadXlsx(`/reports/quarterly.template.xlsx?year=${year}&quarter=${quarter}&category=Contractor`, `AOD_Quarterly_${quarter}_${year}_Template.xlsx`)
+      .catch(e => setError(e.message));
+
   const handleCopyTable = (tableId) => {
     const el = document.getElementById(tableId);
     if (!el) return;
@@ -122,6 +145,14 @@ export default function QuarterlyReport() {
             {loading ? 'Loading…' : 'Generate'}
           </button>
           {data && <>
+            <button onClick={handleExportTemplate}
+              className="flex items-center gap-2 bg-emerald-600 text-white px-4 py-2 rounded hover:bg-emerald-700 text-sm">
+              <Download className="w-4 h-4" /> Contractor Template (.xlsx)
+            </button>
+            <button onClick={handleExportData}
+              className="flex items-center gap-2 bg-green-600 text-white px-4 py-2 rounded hover:bg-green-700 text-sm">
+              <Download className="w-4 h-4" /> Export Data (.xlsx)
+            </button>
             <button onClick={handlePrint}
               className="flex items-center gap-2 bg-gray-600 text-white px-4 py-2 rounded hover:bg-gray-700 text-sm">
               <Printer className="w-4 h-4" /> Print
@@ -140,6 +171,13 @@ export default function QuarterlyReport() {
         <div className="bg-white rounded-lg border border-dashed border-gray-300 p-16 text-center text-gray-400">
           <FileText className="w-12 h-12 mx-auto mb-3 opacity-40" />
           <p className="text-lg">Select a year and quarter then click <strong>Generate</strong></p>
+        </div>
+      )}
+
+      {data && !totals.TotalTests && (
+        <div className="bg-amber-50 border border-amber-300 text-amber-800 px-4 py-3 rounded mb-6 flex items-center gap-2 print:hidden">
+          <AlertTriangle className="w-5 h-5 flex-shrink-0" />
+          <span>No test data found for {quarter} {year} ({QUARTER_LABELS[quarter]}). Check the selected quarter or verify tests have been recorded.</span>
         </div>
       )}
 
