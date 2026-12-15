@@ -130,21 +130,73 @@ function _warnIfCloudSync(filePath) {
   }
 }
 
+/**
+ * better-sqlite3 compatibility wrapper over node's built-in node:sqlite.
+ * Used when the native better-sqlite3 binary can't load (e.g. hosts with
+ * old glibc and no compiler). Implements the subset of the API this app
+ * uses: prepare().all/get/run (array or variadic params), pragma(),
+ * exec(), transaction(), close().
+ */
+function wrapNodeSqlite(rawDb) {
+  const normArgs = (args) =>
+    (args.length === 1 && Array.isArray(args[0])) ? args[0] : args;
+
+  return {
+    prepare(sql) {
+      const stmt = rawDb.prepare(sql);
+      return {
+        all:  (...a) => stmt.all(...normArgs(a)),
+        get:  (...a) => stmt.get(...normArgs(a)),
+        run:  (...a) => stmt.run(...normArgs(a)),
+      };
+    },
+    pragma(str) {
+      const stmt = rawDb.prepare(`PRAGMA ${str}`);
+      try { return stmt.all(); } catch { return []; }
+    },
+    exec(sql) { return rawDb.exec(sql); },
+    transaction(fn) {
+      return (...args) => {
+        rawDb.exec('BEGIN');
+        try {
+          const result = fn(...args);
+          rawDb.exec('COMMIT');
+          return result;
+        } catch (err) {
+          try { rawDb.exec('ROLLBACK'); } catch {}
+          throw err;
+        }
+      };
+    },
+    close() { return rawDb.close(); },
+  };
+}
+
 async function sqliteInit(config) {
-  const { default: BetterSQLite } = await import('better-sqlite3');
   sqlitePath = config.path;
 
   const dir = dirname(sqlitePath);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 
-  sqliteDb = new BetterSQLite(sqlitePath);
+  let driver = 'better-sqlite3';
+  try {
+    const { default: BetterSQLite } = await import('better-sqlite3');
+    sqliteDb = new BetterSQLite(sqlitePath);
+  } catch (nativeErr) {
+    // Fall back to node:sqlite (built into Node >= 22) — no native build needed
+    const { DatabaseSync } = await import('node:sqlite');
+    sqliteDb = wrapNodeSqlite(new DatabaseSync(sqlitePath));
+    driver = 'node:sqlite';
+    logger.warn('better-sqlite3 unavailable, using built-in node:sqlite', { error: nativeErr.message });
+  }
+
   // WAL mode: faster writes, readers never block writers
   sqliteDb.pragma('journal_mode = WAL');
   sqliteDb.pragma('synchronous = NORMAL');
   sqliteDb.pragma('busy_timeout = 5000'); // wait up to 5s on lock contention
 
   _warnIfCloudSync(sqlitePath);
-  logger.startup('SQLite initialised (better-sqlite3)', { path: sqlitePath });
+  logger.startup(`SQLite initialised (${driver})`, { path: sqlitePath });
 }
 
 // ─── MSSQL adapter (connection pool) ─────────────────────────────────────────
