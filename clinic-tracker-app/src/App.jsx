@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
-import { AppProvider } from './context/AppContext';
+import { AppProvider, useApp } from './context/AppContext';
 import Layout from './components/Layout';
 
 import Dashboard from './pages/Dashboard';
@@ -25,6 +25,7 @@ import PatientSearch from './pages/PatientSearch';
 import Documents from './pages/Documents';
 import SDSManager from './pages/SDSManager';
 import QuarterlyReport from './pages/QuarterlyReport';
+import Login from './pages/Login';
 
 // Apply saved font size preference on load
 const applyFontSizePreference = () => {
@@ -37,6 +38,15 @@ const applyFontSizePreference = () => {
 };
 
 const AppRoutes = () => {
+  const { authConfig, currentUser } = useApp();
+
+  if (!authConfig.checked) {
+    return <div className="min-h-screen flex items-center justify-center text-gray-400">Loading…</div>;
+  }
+  if (authConfig.required && !currentUser) {
+    return <Login />;
+  }
+
   return (
     <Routes>
       <Route path="/*" element={

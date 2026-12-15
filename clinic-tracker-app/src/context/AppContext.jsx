@@ -25,10 +25,31 @@ export const AppProvider = ({ children }) => {
   });
   const [employerCategories, setEmployerCategories] = useState(['Employee', 'Contractor']);
   const [currentUser, setCurrentUser] = useState(null);
+  const [authConfig, setAuthConfig] = useState({ checked: false, required: false });
   const [ptConfig, setPtConfig] = useState(null);
   const [hideBadgeNumber, setHideBadgeNumber] = useState(false);
   const [oralPanel, setOralPanel] = useState(['THC', 'AMP', 'MET', 'COC', 'OPI', 'OXY', 'BZO']);
   const [urinePanel, setUrinePanel] = useState(['THC', 'AMP', 'MET', 'COC', 'OPI', 'OXY', 'BZO']);
+
+  // Check whether the server requires login; restore session if a token exists
+  useEffect(() => {
+    (async () => {
+      try {
+        const cfg = await api.getAuthConfig();
+        const required = !!cfg?.secureLogin;
+        if (required && api.getToken()) {
+          try {
+            setCurrentUser(await api.getCurrentUser());
+          } catch {
+            api.logout();
+          }
+        }
+        setAuthConfig({ checked: true, required });
+      } catch {
+        setAuthConfig({ checked: true, required: false });
+      }
+    })();
+  }, []);
 
   // Load lookups and settings on mount
   useEffect(() => {
@@ -108,6 +129,7 @@ export const AppProvider = ({ children }) => {
     getEmployeeLabel,
     getContractorLabel,
     currentUser,
+    authConfig,
     ptConfig,
     setPtConfigDirect: setPtConfig,
     hideBadgeNumber,
