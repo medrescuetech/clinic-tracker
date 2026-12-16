@@ -82,6 +82,9 @@ def main():
     for rep in patch.get('replacements', []):
         expected = rep.get('count', 1)
         found = updated.count(rep['find'])
+        if found == 0 and rep['replace'] in updated:
+            skipped.append(rep.get('name', rep['find'][:40]) + ' (already applied)')
+            continue
         if found != expected:
             if rep.get('required', True):
                 raise ValueError('Server patch %r expected %d occurrence(s), found %d; no changes made' % (rep.get('name', rep['find'][:40]), expected, found))

@@ -58,7 +58,7 @@ const PatientTracker = () => {
   const cfg = ptConfig || DEFAULT_PT_CONFIG;
   const WR_NWR_OPTIONS = cfg.enableCamp !== false ? [...BASE_WR_NWR, ...CAMP_OPTIONS] : BASE_WR_NWR;
   const today = format(new Date(), 'yyyy-MM-dd');
-  const sevenDaysAgo = format(subDays(new Date(), 6), 'yyyy-MM-dd');
+  const fourteenDaysAgo = format(subDays(new Date(), 13), 'yyyy-MM-dd');
 
   const [events, setEvents] = useState([]);
   const [workers, setWorkers] = useState([]);
@@ -68,7 +68,7 @@ const PatientTracker = () => {
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [editingEvent, setEditingEvent] = useState(null);
-  const [startDate, setStartDate] = useState(sevenDaysAgo);
+  const [startDate, setStartDate] = useState(fourteenDaysAgo);
   const [endDate, setEndDate] = useState(today);
   const [filterType, setFilterType] = useState('');
   const [searchTerm, setSearchTerm] = useState('');

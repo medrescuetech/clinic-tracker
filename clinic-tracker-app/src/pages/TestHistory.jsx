@@ -11,7 +11,7 @@ const TestHistory = () => {
   const [tests, setTests] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState({
-    dateFrom: format(new Date(Date.now() - 30*24*60*60*1000), 'yyyy-MM-dd'),
+    dateFrom: format(new Date(Date.now() - 14*24*60*60*1000), 'yyyy-MM-dd'),
     dateTo: format(new Date(), 'yyyy-MM-dd'),
     testTypeId: '',
     isPending: '',
