@@ -213,6 +213,24 @@ def main():
             'replace': "endDate",
             'count': 1,
         },
+        # Route-ordering fix: /api/users/:id shadowed /api/users/roles and
+        # /api/users/me. Passthrough guards let those reach their handlers.
+        {
+            'name': 'users-id-passthrough',
+            'find': "app.get('/api/users/:id', (req, res) => {\n"
+                    "  const user = queryOne(USER_SELECT + ' WHERE u.UserID = ?', [req.params.id]);",
+            'replace': "app.get('/api/users/:id', (req, res, next) => {\n"
+                       "  if (req.params.id === 'roles' || req.params.id === 'me') return next();\n"
+                       "  const user = queryOne(USER_SELECT + ' WHERE u.UserID = ?', [req.params.id]);",
+            'count': 2,
+        },
+        {
+            'name': 'users-me-put-passthrough',
+            'find': "app.put('/api/users/:id', (req, res) => {",
+            'replace': "app.put('/api/users/:id', (req, res, next) => {\n"
+                       "  if (req.params.id === 'me') return next();",
+            'count': 2,
+        },
     ]
     patch = {'import': "import { reconciliationRouter } from './reconciliation.js';", 'mount': "app.use('/api/reconciliation'," + mount, 'replacements': replacements}
     (output / 'patch.json').write_text(json.dumps(patch), encoding='utf-8')

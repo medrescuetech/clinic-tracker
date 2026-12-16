@@ -1752,7 +1752,8 @@ app.get('/api/users', (req, res) => {
 });
 
 // Get single user
-app.get('/api/users/:id', (req, res) => {
+app.get('/api/users/:id', (req, res, next) => {
+  if (req.params.id === 'roles' || req.params.id === 'me') return next();
   const user = queryOne(USER_SELECT + ' WHERE u.UserID = ?', [req.params.id]);
   if (!user) return res.status(404).json({ error: 'User not found' });
   res.json({
@@ -1798,7 +1799,8 @@ app.post('/api/users', (req, res) => {
 });
 
 // Update user
-app.put('/api/users/:id', (req, res) => {
+app.put('/api/users/:id', (req, res, next) => {
+  if (req.params.id === 'me') return next();
   const existing = queryOne('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'User not found' });
 
@@ -4412,7 +4414,8 @@ app.get('/api/users/roles', (req, res) => {
   res.json(query('SELECT * FROM Role ORDER BY RoleID'));
 });
 
-app.get('/api/users/:id', (req, res) => {
+app.get('/api/users/:id', (req, res, next) => {
+  if (req.params.id === 'roles' || req.params.id === 'me') return next();
   const user = queryOne(USER_SELECT + ' WHERE u.UserID = ?', [req.params.id]);
   if (!user) return res.status(404).json({ error: 'User not found' });
   res.json(user);
@@ -4449,7 +4452,8 @@ app.post('/api/users', (req, res) => {
   res.json({ id: result.lastInsertRowid });
 });
 
-app.put('/api/users/:id', (req, res) => {
+app.put('/api/users/:id', (req, res, next) => {
+  if (req.params.id === 'me') return next();
   const { firstName, lastName, fullName, email, uniqueId,
           roleId, isClinician, credentials, isActive, password } = req.body;
 
