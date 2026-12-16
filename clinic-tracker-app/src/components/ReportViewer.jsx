@@ -145,18 +145,88 @@ export default function ReportViewer({ reportId, reportName, data, params, isCus
       .map(([k, v]) => ({ key: k, rows: v, cols: Object.keys(v[0]).map(c => ({ key: c, label: c })) }));
   }, [data]);
 
+  // TC Site Weekly: optional staff names included on the report and its exports
+  const showStaffFields = reportId === 'tc-site-weekly';
+  const [staff, setStaff] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('tcWeeklyStaff')) || { outgoing: '', incoming: '' }; }
+    catch { return { outgoing: '', incoming: '' }; }
+  });
+  const updateStaff = (k) => (e) => setStaff(s => {
+    const next = { ...s, [k]: e.target.value };
+    localStorage.setItem('tcWeeklyStaff', JSON.stringify(next));
+    return next;
+  });
+  const staffRows = showStaffFields && (staff.outgoing || staff.incoming)
+    ? [
+        ...(staff.outgoing ? [{ Role: 'Outgoing medics', Names: staff.outgoing }] : []),
+        ...(staff.incoming ? [{ Role: 'Incoming crew', Names: staff.incoming }] : []),
+      ]
+    : [];
+
+  // Client-side export: builds the workbook from the loaded report data so it
+  // works for every report, including ones with no server-side generator.
   async function handleExcel() {
     setExporting(true);
-    try { await api.exportReportExcel(reportId, params); }
-    catch (e) { alert('Excel export failed: ' + e.message); }
+    try {
+      const XLSX = await import('xlsx');
+      const wb = XLSX.utils.book_new();
+      const addSheet = (name, rows) => {
+        if (rows?.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), name.replace(/[[\]:*?/\\]/g, ' ').slice(0, 31));
+      };
+      if (data.summary && !Array.isArray(data.summary)) {
+        addSheet('Summary', Object.entries(data.summary).map(([k, v]) => ({ Metric: k.replace(/([A-Z])/g, ' $1'), Value: v })));
+      }
+      addSheet('Staff', staffRows);
+      addSheet('Report', sortedRows.length ? sortedRows : autoRows);
+      for (const sec of extraSections) addSheet(sec.key, sec.rows);
+      if (!wb.SheetNames.length) throw new Error('No data to export');
+      XLSX.writeFile(wb, `${reportId}-${params?.startDate || 'export'}.xlsx`);
+    } catch (e) { alert('Excel export failed: ' + e.message); }
     finally { setExporting(false); }
   }
 
-  async function handlePdf() {
-    setPdfing(true);
-    try { await api.openReportPdf(reportId, params); }
-    catch (e) { alert('PDF failed: ' + e.message); }
-    finally { setPdfing(false); }
+  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  function handlePdf() {
+    const win = window.open('', '_blank');
+    if (!win) { alert('Pop-ups are blocked. Please allow pop-ups for this site and try again.'); return; }
+    const title = (reportName || reportId || 'Report');
+    const tableHtml = (cols, rows) => !rows?.length ? '<p><em>No data</em></p>' :
+      `<table><thead><tr>${cols.map(c => `<th>${esc(c.label || c.key)}</th>`).join('')}</tr></thead><tbody>${
+        rows.map(r => `<tr>${cols.map(c => `<td>${esc(fmtVal(r[c.key], c.type))}</td>`).join('')}</tr>`).join('')
+      }</tbody></table>`;
+    let body = '';
+    if (data.summary && !Array.isArray(data.summary)) {
+      body += `<div class="metrics">${Object.entries(data.summary).map(([k, v]) =>
+        `<div class="metric"><div class="mval">${esc(v)}</div><div class="mlabel">${esc(k.replace(/([A-Z])/g, ' $1'))}</div></div>`).join('')}</div>`;
+    }
+    if (staffRows.length) body += `<h3>Staff</h3>${tableHtml([{ key: 'Role', label: 'Role' }, { key: 'Names', label: 'Names' }], staffRows)}`;
+    if (autoCols.length) body += tableHtml(autoCols, sortedRows);
+    for (const sec of extraSections) body += `<h3>${esc(sec.key.replace(/([A-Z])/g, ' $1'))}</h3>${tableHtml(sec.cols, sec.rows)}`;
+    win.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${esc(title)}</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Arial,sans-serif;font-size:11pt;color:#222;padding:20px}
+h1{font-size:16pt;margin-bottom:4px}
+h3{font-size:11pt;margin:12px 0 4px;color:#555}
+.meta{color:#666;font-size:9pt;margin-bottom:16px}
+.metrics{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+.metric{border:1px solid #ddd;border-radius:6px;padding:10px 16px;min-width:120px}
+.mval{font-size:18pt;font-weight:bold;color:#2563eb}
+.mlabel{font-size:9pt;color:#666;margin-top:2px}
+table{width:100%;border-collapse:collapse;margin-bottom:16px;font-size:10pt}
+th{background:#1e3a5f;color:#fff;text-align:left;padding:6px 8px;font-size:9pt}
+td{padding:5px 8px;border-bottom:1px solid #e5e7eb}
+tr:nth-child(even) td{background:#f9fafb}
+@media print{body{padding:0}button{display:none}}
+</style>
+</head><body>
+<h1>${esc(title)}</h1>
+<div class="meta">Period: ${esc(params?.startDate || '—')} → ${esc(params?.endDate || '—')} &nbsp;|&nbsp; Generated: ${new Date().toLocaleString('en-AU')}</div>
+<button onclick="window.print()" style="margin-bottom:12px;padding:6px 14px;background:#2563eb;color:#fff;border:none;border-radius:4px;cursor:pointer">Print / Save PDF</button>
+${body || '<p>No data for this report.</p>'}
+</body></html>`);
+    win.document.close();
   }
 
   async function handleDrilldown() {
@@ -219,6 +289,42 @@ export default function ReportViewer({ reportId, reportName, data, params, isCus
       </div>
 
       <div className="p-5">
+        {/* Staff fields (TC Site Weekly only) — outgoing medics / incoming crew */}
+        {showStaffFields && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-5 p-4 bg-blue-50 border border-blue-100 rounded-xl">
+            <div>
+              <label className="block text-xs font-medium text-blue-800 mb-1">Outgoing medics (current staff)</label>
+              <input type="text" value={staff.outgoing} onChange={updateStaff('outgoing')}
+                placeholder="e.g. J Smith, A Jones" className="w-full px-3 py-2 border border-blue-200 rounded-lg text-sm bg-white" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-blue-800 mb-1">Incoming crew</label>
+              <input type="text" value={staff.incoming} onChange={updateStaff('incoming')}
+                placeholder="e.g. K Brown" className="w-full px-3 py-2 border border-blue-200 rounded-lg text-sm bg-white" />
+            </div>
+          </div>
+        )}
+        {staffRows.length > 0 && (
+          <div className="mb-5">
+            <h4 className="text-sm font-medium text-gray-700 mb-2">Staff</h4>
+            <div className="overflow-x-auto rounded-lg border border-gray-200 max-w-xl">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-700 text-white">
+                  <tr><th className="px-3 py-2 text-left text-xs font-medium">Role</th><th className="px-3 py-2 text-left text-xs font-medium">Names</th></tr>
+                </thead>
+                <tbody>
+                  {staffRows.map((r, i) => (
+                    <tr key={i} className={i % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
+                      <td className="px-3 py-2 border-b border-gray-100 text-xs font-medium">{r.Role}</td>
+                      <td className="px-3 py-2 border-b border-gray-100 text-xs">{r.Names}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
         {/* Summary cards */}
         {data.summary && <SummaryCards summary={data.summary} />}
 

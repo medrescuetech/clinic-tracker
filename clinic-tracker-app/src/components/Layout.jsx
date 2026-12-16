@@ -3,6 +3,7 @@ import { Tooltip } from './Tooltip';
 import { HELP } from '../utils/helpText';
 import { NavLink, useLocation } from 'react-router-dom';
 import UserProfile from './UserProfile';
+import { useApp } from '../context/AppContext';
 import { 
   LayoutDashboard, 
   Users, 
@@ -72,7 +73,15 @@ const navGroups = [
     label: 'Reports',
     items: [
       { to: '/quarterly', icon: ClipboardList, label: 'Quarterly Report', tip: 'Generate the quarterly AOD contractor report' },
+      { to: '/reports?report=tc-site-weekly', icon: ClipboardList, label: 'TC Site Weekly Report', tip: 'Combined TC site weekly summary — injuries, treatments and AOD testing' },
       { to: '/reports', icon: BarChart3, label: 'Reports', tip: HELP.nav.reports },
+    ]
+  },
+  {
+    id: 'users',
+    label: 'Users',
+    items: [
+      { to: '/users', icon: Users, label: 'Users & Clinicians', tip: 'Manage user accounts, passwords, roles and clinicians' },
     ]
   },
   {
@@ -81,6 +90,7 @@ const navGroups = [
     items: [
       { to: '/settings', icon: Settings, label: 'Settings', tip: HELP.nav.settings },
       { to: '/admin', icon: Shield, label: 'Admin', tip: HELP.nav.admin },
+      { to: '/reconciliation', icon: ClipboardCheck, label: 'Data Review', tip: 'Review master identities and historical records' },
     ]
   },
 ];
@@ -99,6 +109,10 @@ function getActiveGroupId(pathname) {
 const Layout = ({ children }) => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const location = useLocation();
+  const { currentUser } = useApp();
+  // Only admins see the System section; when no user is signed in, allow all
+  const isAdmin = !currentUser || /admin|super/i.test(currentUser.role || currentUser.RoleName || '');
+  const visibleGroups = navGroups.filter(g => g.id !== 'system' || isAdmin);
 
   const [openGroups, setOpenGroups] = useState(() => {
     const id = getActiveGroupId(location.pathname);
@@ -179,7 +193,7 @@ const Layout = ({ children }) => {
         
         <nav className="flex-1 p-4 overflow-y-auto">
           <ul className="space-y-1">
-            {navGroups.map((group) => (
+            {visibleGroups.map((group) => (
               <li key={group.id} className="mb-1">
                 {group.items.length === 1 ? (() => {
                   const { to, icon: Icon, label, tip } = group.items[0];

@@ -16,6 +16,8 @@ import openpyxl, sqlite3, shutil, re, os, datetime
 from difflib import SequenceMatcher
 from openpyxl import Workbook
 
+raise SystemExit('Legacy database replacement is disabled. Use stage_reconciliation.py to generate review-only staging data; do not deploy clinic_tracker_clean.db.')
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 SRC_DB  = r"C:\Users\agill\OneDrive\AOD tracker\clinic-tracker-app\server\database\aod_tracker.db"
 OUT_DB  = os.path.join(BASE, "clinic_tracker_clean.db")

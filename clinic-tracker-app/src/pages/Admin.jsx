@@ -206,6 +206,8 @@ const SettingsGeneralPanel = ({ adminToken }) => {
   const [bacAutoSaving, setBacAutoSaving] = useState(false);
   const [hideBadgeNumber, setHideBadgeNumber] = useState(false);
   const [badgeSaving, setBadgeSaving] = useState(false);
+  const [randomSelection, setRandomSelection] = useState(false);
+  const [randomSaving, setRandomSaving] = useState(false);
 
   useEffect(() => { load(); }, [adminToken]);
   useEffect(() => {
@@ -221,6 +223,7 @@ const SettingsGeneralPanel = ({ adminToken }) => {
         if (coc) setRequireCocUploads(coc.ConfigValue === 'true');
         if (data.bacAutoClose !== undefined) setBacAutoClose(data.bacAutoClose);
         if (data.hideBadgeNumber !== undefined) setHideBadgeNumber(data.hideBadgeNumber);
+        if (data.randomSelectionEnabled !== undefined) setRandomSelection(data.randomSelectionEnabled);
       });
   };
 
@@ -289,6 +292,23 @@ const SettingsGeneralPanel = ({ adminToken }) => {
             <button onClick={async () => { setBadgeSaving(true); await putAppSettings({ hideBadgeNumber: !hideBadgeNumber }); setHideBadgeNumber(v => !v); setBadgeSaving(false); }} disabled={badgeSaving}
               className={`flex items-center gap-2 px-4 py-2 rounded-lg font-medium text-sm transition-colors disabled:opacity-50 ${hideBadgeNumber ? 'bg-green-600 text-white hover:bg-green-700' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>
               {hideBadgeNumber ? <><ToggleRight className="w-5 h-5" /> Hidden</> : <><ToggleLeft className="w-5 h-5" /> Visible</>}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Random Selection */}
+      <div className="bg-white rounded-xl shadow-sm border">
+        <div className="p-4 border-b"><h2 className="font-semibold">AOD Scheduling</h2></div>
+        <div className="p-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="font-medium text-gray-900">Random Selection Generator</p>
+              <p className="text-sm text-gray-500 mt-0.5">When enabled, staff can generate random test selections from the Scheduling page and Testing Management. Hidden by default.</p>
+            </div>
+            <button onClick={async () => { setRandomSaving(true); await putAppSettings({ randomSelectionEnabled: !randomSelection }); setRandomSelection(v => !v); setRandomSaving(false); }} disabled={randomSaving}
+              className={`flex items-center gap-2 px-4 py-2 rounded-lg font-medium text-sm transition-colors disabled:opacity-50 ${randomSelection ? 'bg-green-600 text-white hover:bg-green-700' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>
+              {randomSelection ? <><ToggleRight className="w-5 h-5" /> Enabled</> : <><ToggleLeft className="w-5 h-5" /> Disabled</>}
             </button>
           </div>
         </div>

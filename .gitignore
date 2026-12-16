@@ -54,3 +54,6 @@ Thumbs.db
 .DS_Store
 _recon/*.db
 _recon/*.xlsx
+_recon/validated-review*/
+_recon/source_audit.json
+__pycache__/

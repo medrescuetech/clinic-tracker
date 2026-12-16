@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 import { randomBytes } from 'crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const LOG_DIR = join(__dirname, 'logs');
+export const LOG_DIR = process.env.LOG_DIR || join(__dirname, 'logs');
 
 if (!existsSync(LOG_DIR)) mkdirSync(LOG_DIR, { recursive: true });
 

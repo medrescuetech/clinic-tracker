@@ -18,6 +18,7 @@ import { getSmtpConfig, saveSmtpConfig, testSmtp, sendMail, sendTestEmail, getEm
 import { networkInterfaces } from 'os';
 import { pack as sevenZipPack } from '7zip-min';
 import { importAodWorkbook, importPatientWorkbook } from './importers.js';
+import { reconciliationRouter } from './reconciliation.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -372,6 +373,8 @@ ensureColumn('PatientEvent', 'EventType', 'EventType TEXT');
 ensureColumn('PatientEvent', 'PresentingComplaint', 'PresentingComplaint TEXT');
 ensureColumn('PatientEvent', 'Disposition', 'Disposition TEXT');
 ensureColumn('PatientEvent', 'PersonName', 'PersonName TEXT');
+ensureColumn('Person', 'UpdatedAt', 'UpdatedAt TEXT');
+ensureColumn('Person', 'CreatedAt', 'CreatedAt TEXT');
 
 // â”€â”€ Archive tables â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 run(`CREATE TABLE IF NOT EXISTS ArchiveJob (
@@ -741,7 +744,7 @@ saveDb();
 // FILE UPLOAD CONFIGURATION
 // ============================================
 
-const UPLOADS_DIR = join(__dirname, 'uploads');
+const UPLOADS_DIR = process.env.UPLOAD_DIR || join(__dirname, 'uploads');
 const TEST_DOCS_DIR = join(UPLOADS_DIR, 'test-documents');
 
 // Ensure upload directories exist
@@ -976,6 +979,19 @@ forceSaveDb(); // initial flush after schema setup
 app.use(cors());
 app.use(express.json());
 app.use(requestLogger);
+app.use('/api/reconciliation', reconciliationRouter(db, (req, res, next) => {
+  if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) return res.status(503).json({ error: 'Review requires a configured JWT secret' });
+  try {
+    const header = req.headers.authorization || '';
+    if (!header.startsWith('Bearer ')) return res.status(401).json({ error: 'Sign in to review imported data' });
+    const payload = jwt.verify(header.slice(7), JWT_SECRET);
+    const user = queryOne('SELECT u.UserID,r.Name,r.Permissions FROM User u JOIN Role r ON r.RoleID=u.RoleID WHERE u.UserID=? AND u.IsActive=1', [payload.userId]);
+    if (!user) return res.status(401).json({ error: 'Active account required' });
+    if (!['admin', 'administrator'].includes(user.Name.toLowerCase()) && !JSON.parse(user.Permissions || '[]').includes('all')) return res.status(403).json({ error: 'Administrator access required' });
+    req.user = { userId: user.UserID };
+    next();
+  } catch { res.status(401).json({ error: 'Invalid or expired session' }); }
+}));
 
 if (SERVE_FRONTEND) {
   app.use(express.static(FRONTEND_DIST_PATH));
@@ -7271,7 +7287,7 @@ app.get('/api/admin/error-logs', adminAuth, (req, res) => {
   const { date, level, type = 'error' } = req.query;
   const logDate = date || new Date().toISOString().split('T')[0];
   const prefix = type === 'app' ? 'app' : type === 'access' ? 'access' : 'error';
-  const logPath = join(__dirname, 'logs', `${prefix}-${logDate}.log`);
+  const logPath = join(LOG_DIR, `${prefix}-${logDate}.log`);
 
   try {
     if (!existsSync(logPath)) {
@@ -7298,7 +7314,6 @@ app.get('/api/admin/error-logs', adminAuth, (req, res) => {
 // List available log dates
 app.get('/api/admin/log-dates', adminAuth, (req, res) => {
   try {
-    const LOG_DIR = join(__dirname, 'logs');
     const files = existsSync(LOG_DIR) ? readdirSync(LOG_DIR) : [];
     const dates = new Set();
     for (const f of files) {
@@ -10236,7 +10251,7 @@ app.post('/api/admin/archive/clinicians', requireAdmin, (req, res) => {
 // DATABASE BACKUP MANAGER
 // ============================================
 
-const BACKUPS_DIR = join(__dirname, '..', 'backups');
+const BACKUPS_DIR = process.env.BACKUP_DIR || join(__dirname, '..', 'backups');
 
 function ensureBackupsDir() {
   if (!existsSync(BACKUPS_DIR)) mkdirSync(BACKUPS_DIR, { recursive: true });

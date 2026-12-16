@@ -705,7 +705,7 @@ const NewTest = () => {
                   value={form.donorName} 
                   onChange={(e) => handleNameChange(e.target.value)}
                   onFocus={() => form.donorName.length >= 2 && suggestions.length > 0 && setShowSuggestions(true)}
-                  placeholder="Enter donor name..." 
+                  placeholder="SURNAME, First Name" 
                   className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg" 
                   required 
                 />

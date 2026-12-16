@@ -7,6 +7,7 @@ import {
   FileText
 } from 'lucide-react';
 import api from '../services/api';
+import { useSearchParams } from 'react-router-dom';
 import ReportViewer from '../components/ReportViewer';
 import ReportBuilder from '../components/ReportBuilder';
 import { format, startOfMonth, endOfMonth, startOfWeek, endOfWeek } from 'date-fns';
@@ -86,7 +87,7 @@ const CATEGORIES = [
   {
     id: 'tc-site-weekly', label: '2.4 TC Site Weekly Reports', icon: ClipboardList, color: 'teal',
     reports: [
-      { id: 'tc-site-weekly',     name: 'TC Site Weekly Dashboard',  desc: 'Combined weekly summary with all sections' },
+      { id: 'tc-site-weekly',     name: 'TC Site Weekly Report',  desc: 'Combined weekly summary with all sections' },
       { id: 'patient-wr-location',name: 'WR Injury Locations',     desc: 'Work-related injuries by body location' },
       { id: 'patient-wr-type',    name: 'WR Injury Types',         desc: 'Work-related injuries by injury type' },
       { id: 'patient-wr-class',   name: 'WR/NWR Classification',   desc: 'Work vs Non-Work split' },
@@ -222,6 +223,16 @@ export default function ReportsHub() {
     start: format(startOfMonth(new Date()), 'yyyy-MM-dd'),
     end:   format(endOfMonth(new Date()),   'yyyy-MM-dd'),
   });
+
+  const [searchParams] = useSearchParams();
+  useEffect(() => {
+    const want = searchParams.get('report');
+    if (!want) return;
+    for (const cat of CATEGORIES) {
+      const report = cat.reports.find(r => r.id === want);
+      if (report) { setExpandedCategory(cat.id); setTab(0); runReport(report); break; }
+    }
+  }, [searchParams]);
 
   useEffect(() => {
     api.getEmployers().then(d => {

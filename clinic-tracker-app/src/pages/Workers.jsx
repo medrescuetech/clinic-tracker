@@ -54,6 +54,11 @@ const Workers = () => {
   const [showImportModal, setShowImportModal] = useState(false);
   const [showSimpleImportModal, setShowSimpleImportModal] = useState(false);
   const [mergingWorker, setMergingWorker] = useState(null);
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 50;
+  const totalPages = Math.max(1, Math.ceil(workers.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedWorkers = workers.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
   useEffect(() => {
     loadData();
@@ -76,6 +81,7 @@ const Workers = () => {
 
   const handleSearch = async () => {
     setLoading(true);
+    setPage(1);
     await loadData();
   };
 
@@ -241,7 +247,7 @@ const Workers = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {workers.map(worker => (
+                {pagedWorkers.map(worker => (
                   <tr key={worker.PersonID} className="hover:bg-gray-50">
                     <td className="px-4 py-3">
                       <p className="font-medium text-gray-900">{worker.FullName}</p>
@@ -302,6 +308,22 @@ const Workers = () => {
                 ))}
               </tbody>
             </table>
+            <div className="flex items-center justify-between px-4 py-3 border-t border-gray-100 text-sm text-gray-600">
+              <span>
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, workers.length)} of {workers.length}
+              </span>
+              <div className="flex gap-2 items-center">
+                <button onClick={() => setPage(safePage - 1)} disabled={safePage <= 1}
+                  className="px-3 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 disabled:opacity-40">
+                  Previous
+                </button>
+                <span>Page {safePage} of {totalPages}</span>
+                <button onClick={() => setPage(safePage + 1)} disabled={safePage >= totalPages}
+                  className="px-3 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 disabled:opacity-40">
+                  Next
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>

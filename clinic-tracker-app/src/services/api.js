@@ -91,10 +91,13 @@ class ApiService {
   }
 
   async createPerson(data) {
-    return this.request('/persons', {
+    const result = await this.request('/persons', {
       method: 'POST',
       body: JSON.stringify(data),
     });
+    const id = result?.personId ?? result?.PersonID;
+    if (id) this.syncReconciliationPerson(id);
+    return result;
   }
 
   async getPerson(id) {
@@ -106,10 +109,17 @@ class ApiService {
   }
 
   async updatePerson(id, data) {
-    return this.request(`/persons/${id}`, {
+    const result = await this.request(`/persons/${id}`, {
       method: 'PUT',
       body: JSON.stringify(data),
     });
+    this.syncReconciliationPerson(id);
+    return result;
+  }
+
+  async syncReconciliationPerson(personId) {
+    try { return await this.request(`/reconciliation/person/${personId}/sync`, { method: 'POST' }); }
+    catch { return { resolved: 0 }; }
   }
 
   async deletePerson(id) {
@@ -142,6 +152,14 @@ class ApiService {
     if (employerId) params.set('employerId', employerId);
     if (excludeId)  params.set('excludeId', excludeId);
     return this.request(`/persons/check-duplicate?${params.toString()}`);
+  }
+
+  async getReconciliationPersonMatch({ name, dob } = {}) {
+    const params = new URLSearchParams();
+    if (name) params.set('name', name);
+    if (dob)  params.set('dob', dob);
+    try { return await this.request(`/reconciliation/person-match?${params.toString()}`); }
+    catch { return { exact: [], sameName: [], sameDOB: [], variant: [] }; }
   }
 
   async getMergePreview(aId, bId) {
@@ -195,10 +213,13 @@ class ApiService {
   }
 
   async createTest(data) {
-    return this.request('/tests', {
+    const result = await this.request('/tests', {
       method: 'POST',
       body: JSON.stringify(data),
     });
+    const personId = data?.personId ?? data?.PersonID;
+    if (personId) this.syncReconciliationPerson(personId);
+    return result;
   }
 
   async updateTest(id, data) {
@@ -627,10 +648,13 @@ class ApiService {
   }
 
   async createPatientEvent(data) {
-    return this.request('/patient-events', {
+    const result = await this.request('/patient-events', {
       method: 'POST',
       body: JSON.stringify(data),
     });
+    const personId = data?.personId ?? data?.PersonID;
+    if (personId) this.syncReconciliationPerson(personId);
+    return result;
   }
 
   async updatePatientEvent(id, data) {
@@ -827,12 +851,67 @@ class ApiService {
   // COMPREHENSIVE REPORTS
   // ============================================
 
+  // Reports that map to existing backend endpoints; others return a clear message
+  static GENERATE_ROUTES = {
+    'daily-activity':       '/reports/weekly',
+    'tc-site-weekly':       '/reports/site-weekly-event',
+    'patient-wr-location':  '/reports/patient-wr-location',
+    'patient-wr-type':      '/reports/patient-wr-type',
+    'patient-wr-class':     '/reports/patient-wr-class',
+    'patient-nwr-class':    '/reports/patient-nwr-class',
+    'weekly-event':         '/reports/patient-weekly',
+    'wr-injury-outcome':    '/reports/wr-injury-outcome',
+    'aod-weekly-summary':   '/reports/aod-weekly-summary',
+    'aod-nonnegative':      '/reports/aod-nonnegative',
+    'quarter-results':      '/reports/aod-quarterly-detail',
+    'scjv-employees':       '/reports/aod-quarterly-summary',
+    'unique-employees':     '/reports/aod-quarterly-summary',
+    'for-cause':            '/reports/aod-quarterly-for-cause',
+    'pos-bac':              '/reports/aod-quarterly-positive-bac',
+    'quarter-non-negs':     '/reports/aod-quarterly-nonnegative',
+    'pending-other':        '/reports/aod-quarterly-pending',
+  };
+
   // Generate any report by ID
-  async generateReport(reportId, params) {
-    return this.request(`/reports/generate/${reportId}`, {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
+  async generateReport(reportId, params = {}) {
+    const route = ApiService.GENERATE_ROUTES[reportId];
+    if (!route) {
+      try {
+        return await this.request(`/reports/generate/${reportId}`, {
+          method: 'POST',
+          body: JSON.stringify(params),
+        });
+      } catch {
+        throw new Error('This report is not yet available — its report engine has not been built');
+      }
+    }
+    const q = new URLSearchParams();
+    if (params.startDate) q.set('startDate', params.startDate);
+    if (params.endDate)   q.set('endDate', params.endDate);
+    if (params.employerIds?.length) q.set('employers', params.employerIds.join(','));
+    if (reportId === 'weekly-event' && params.startDate) { q.delete('startDate'); q.delete('endDate'); q.set('date', params.startDate); }
+    if (route.includes('quarterly') && params.startDate) {
+      const d = new Date(`${params.startDate}T00:00:00`);
+      q.delete('startDate'); q.delete('endDate');
+      q.set('year', String(d.getFullYear()));
+      q.set('quarter', String(Math.floor(d.getMonth() / 3) + 1));
+    }
+    const data = await this.request(`${route}?${q}`);
+    // Normalise shapes for ReportViewer: summary cards + main table + extra sections
+    if (data?.executiveSummary || data?.sections) {
+      const flat = { ...data, summary: data.executiveSummary };
+      for (const [key, sec] of Object.entries(data.sections || {})) {
+        if (Array.isArray(sec?.rows)) flat[key] = sec.rows;
+      }
+      return flat;
+    }
+    if (data?.totals && data?.byType) {
+      return { ...data, summary: Array.isArray(data.totals) ? data.totals[0] : data.totals, rows: data.byType };
+    }
+    if (data?.summary && Array.isArray(data.summary)) {
+      return { ...data, rows: data.summary, summary: data.totals || null };
+    }
+    return data;
   }
 
   // Export report to Excel — triggers a browser download

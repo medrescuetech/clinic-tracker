@@ -26,6 +26,8 @@ import Documents from './pages/Documents';
 import SDSManager from './pages/SDSManager';
 import QuarterlyReport from './pages/QuarterlyReport';
 import Login from './pages/Login';
+import Reconciliation from './pages/Reconciliation';
+import UsersPage from './pages/Users';
 
 // Apply saved font size preference on load
 const applyFontSizePreference = () => {
@@ -67,8 +69,10 @@ const AppRoutes = () => {
             <Route path="/checks" element={<ChecksTracker />} />
             <Route path="/testing" element={<TestingManagement />} />
             <Route path="/training/eso-report" element={<ESOReport />} />
+            <Route path="/users" element={<UsersPage />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/admin" element={<Admin />} />
+            <Route path="/reconciliation" element={<Reconciliation />} />
             <Route path="/documents" element={<Documents />} />
             <Route path="/sds" element={<SDSManager />} />
             <Route path="/quarterly" element={<QuarterlyReport />} />

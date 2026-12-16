@@ -267,7 +267,7 @@ function PendingTestsPanel({ testTypes }) {
 
 // ─── Main Scheduling page ──────────────────────────────────────────────────────
 const Scheduling = () => {
-  const { lookups, hideBadgeNumber } = useApp();
+  const { lookups, hideBadgeNumber, randomSelectionEnabled } = useApp();
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState('daily');
   const [scheduled, setScheduled] = useState([]);
@@ -397,9 +397,11 @@ const Scheduling = () => {
               <button onClick={() => setShowImportModal(true)} className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700">
                 <Upload className="w-4 h-4" /> Import PDF List
               </button>
-              <button onClick={() => setShowRandomModal(true)} className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700">
-                <Shuffle className="w-4 h-4" /> Random Selection
-              </button>
+              {randomSelectionEnabled && (
+                <button onClick={() => setShowRandomModal(true)} className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700">
+                  <Shuffle className="w-4 h-4" /> Random Selection
+                </button>
+              )}
             </>
           )}
         </div>
@@ -575,14 +577,16 @@ const Scheduling = () => {
             <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-12 text-center text-gray-500">
               <Calendar className="w-12 h-12 mx-auto mb-2 text-gray-300" />
               <p className="font-medium">Nothing scheduled for this date</p>
-              <p className="text-sm mt-1 mb-4">Import a PDF list or create a random selection</p>
+              <p className="text-sm mt-1 mb-4">{randomSelectionEnabled ? 'Import a PDF list or create a random selection' : 'Import a PDF list to get started'}</p>
               <div className="flex justify-center gap-3">
                 <button onClick={() => setShowImportModal(true)} className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm">
                   <Upload className="w-4 h-4" /> Import PDF List
                 </button>
-                <button onClick={() => setShowRandomModal(true)} className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 text-sm">
-                  <Shuffle className="w-4 h-4" /> Random Selection
-                </button>
+                {randomSelectionEnabled && (
+                  <button onClick={() => setShowRandomModal(true)} className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 text-sm">
+                    <Shuffle className="w-4 h-4" /> Random Selection
+                  </button>
+                )}
               </div>
             </div>
           )}

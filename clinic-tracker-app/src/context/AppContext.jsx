@@ -28,6 +28,7 @@ export const AppProvider = ({ children }) => {
   const [authConfig, setAuthConfig] = useState({ checked: false, required: false });
   const [ptConfig, setPtConfig] = useState(null);
   const [hideBadgeNumber, setHideBadgeNumber] = useState(false);
+  const [randomSelectionEnabled, setRandomSelectionEnabled] = useState(false);
   const [oralPanel, setOralPanel] = useState(['THC', 'AMP', 'MET', 'COC', 'OPI', 'OXY', 'BZO']);
   const [urinePanel, setUrinePanel] = useState(['THC', 'AMP', 'MET', 'COC', 'OPI', 'OXY', 'BZO']);
 
@@ -73,6 +74,7 @@ export const AppProvider = ({ children }) => {
       if (settings?.employerCategories) setEmployerCategories(settings.employerCategories);
       if (settings?.patientTrackerConfig) setPtConfig(settings.patientTrackerConfig);
       if (settings?.hideBadgeNumber !== undefined) setHideBadgeNumber(!!settings.hideBadgeNumber);
+      if (settings?.randomSelectionEnabled !== undefined) setRandomSelectionEnabled(!!settings.randomSelectionEnabled);
       if (Array.isArray(settings?.oralPanel) && settings.oralPanel.length) setOralPanel(settings.oralPanel);
       if (Array.isArray(settings?.urinePanel) && settings.urinePanel.length) setUrinePanel(settings.urinePanel);
       return;
@@ -89,6 +91,9 @@ export const AppProvider = ({ children }) => {
       }
       if (settings?.hideBadgeNumber !== undefined) {
         setHideBadgeNumber(!!settings.hideBadgeNumber);
+      }
+      if (settings?.randomSelectionEnabled !== undefined) {
+        setRandomSelectionEnabled(!!settings.randomSelectionEnabled);
       }
       if (Array.isArray(settings?.oralPanel) && settings.oralPanel.length) {
         setOralPanel(settings.oralPanel);
@@ -133,6 +138,7 @@ export const AppProvider = ({ children }) => {
     ptConfig,
     setPtConfigDirect: setPtConfig,
     hideBadgeNumber,
+    randomSelectionEnabled,
     oralPanel,
     urinePanel,
     login,

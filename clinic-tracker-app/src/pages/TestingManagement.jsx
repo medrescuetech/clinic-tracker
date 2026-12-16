@@ -6,6 +6,7 @@ import {
   AlertTriangle, RefreshCw, FlaskConical, X, Calendar, BarChart3, Link
 } from 'lucide-react';
 import api from '../services/api';
+import { useApp } from '../context/AppContext';
 import { format } from 'date-fns';
 
 // ─── Shared helpers ────────────────────────────────────────────────────────────
@@ -486,6 +487,8 @@ const TABS = [
 
 export default function TestingManagement() {
   const navigate = useNavigate();
+  const { randomSelectionEnabled } = useApp();
+  const visibleTabs = TABS.filter(t => t.id !== 'random' || randomSelectionEnabled);
   const [tab,         setTab]         = useState('dna');
   const [testTypes,   setTestTypes]   = useState([]);
   const [employers,   setEmployers]   = useState([]);
@@ -499,7 +502,7 @@ export default function TestingManagement() {
     ]).then(([tt, emp, wt]) => { setTestTypes(tt); setEmployers(emp); setWorkerTypes(wt); });
   }, []);
 
-  const active = TABS.find(t => t.id === tab);
+  const active = visibleTabs.find(t => t.id === tab);
   const Icon = active?.icon || UserX;
 
   return (
@@ -524,7 +527,7 @@ export default function TestingManagement() {
 
       {/* Tabs */}
       <div className="flex gap-1 mb-5 bg-gray-100 rounded-xl p-1 w-fit">
-        {TABS.map(t => {
+        {visibleTabs.map(t => {
           const TIcon = t.icon;
           return (
             <button key={t.id} onClick={() => setTab(t.id)}
@@ -539,7 +542,7 @@ export default function TestingManagement() {
       </div>
 
       {tab === 'dna'    && <DnaTab testTypes={testTypes} />}
-      {tab === 'random' && <RandomGeneratorTab employers={employers} workerTypes={workerTypes} />}
+      {tab === 'random' && randomSelectionEnabled && <RandomGeneratorTab employers={employers} workerTypes={workerTypes} />}
     </div>
   );
 }

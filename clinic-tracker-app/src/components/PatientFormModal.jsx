@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { X, AlertTriangle } from 'lucide-react';
+import { X, AlertTriangle, History } from 'lucide-react';
 import api from '../services/api';
 import { useApp } from '../context/AppContext';
 
@@ -35,18 +35,23 @@ const PatientFormModal = ({ patient, employers, lookups, onClose, onSaved }) => 
   const [saving, setSaving]         = useState(false);
   const [dupStatus, setDupStatus]   = useState('idle'); // idle | checking | exact | partial | clear
   const [dupData, setDupData]       = useState({ exactMatch: null, partialMatches: [] });
+  const [histMatches, setHistMatches] = useState({ exact: [], sameName: [], sameDOB: [], variant: [] });
   const [ackPartial, setAckPartial] = useState(false);
   const dupTimer                    = useRef(null);
 
   const checkDup = useCallback(async (fullName, dob, employerId) => {
-    if (!fullName.trim()) { setDupStatus('idle'); return; }
+    if (!fullName.trim()) { setDupStatus('idle'); setHistMatches({ exact: [], sameName: [], sameDOB: [], variant: [] }); return; }
     setDupStatus('checking');
     try {
-      const result = await api.checkPersonDuplicate({
-        fullName, dob: dob || undefined, employerId: employerId || undefined,
-        excludeId: patient?.PersonID,
-      });
+      const [result, history] = await Promise.all([
+        api.checkPersonDuplicate({
+          fullName, dob: dob || undefined, employerId: employerId || undefined,
+          excludeId: patient?.PersonID,
+        }),
+        api.getReconciliationPersonMatch({ name: fullName, dob: dob || undefined }),
+      ]);
       setDupData(result);
+      setHistMatches(history);
       if (result.exactMatch)                  setDupStatus('exact');
       else if (result.partialMatches?.length) setDupStatus('partial');
       else                                    setDupStatus('clear');
@@ -99,7 +104,9 @@ const PatientFormModal = ({ patient, employers, lookups, onClose, onSaved }) => 
             <div className="col-span-2">
               <label className="block text-sm font-medium text-gray-700 mb-1">Full Name *</label>
               <input type="text" value={form.fullName} onChange={f('fullName')} required
+                placeholder="SURNAME, First Name"
                 className="w-full px-3 py-2 border border-gray-200 rounded-lg" />
+              <p className="text-xs text-gray-500 mt-1">Format: SURNAME, First Name (e.g. SMITH, Jane)</p>
             </div>
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">Date of Birth</label>
@@ -207,6 +214,32 @@ const PatientFormModal = ({ patient, employers, lookups, onClose, onSaved }) => 
               </label>
             </div>
           )}
+          {(() => {
+            const hist = [...histMatches.exact, ...histMatches.sameName, ...histMatches.sameDOB, ...histMatches.variant];
+            if (!hist.length) return null;
+            return (
+              <div className="bg-sky-50 border border-sky-200 rounded-lg p-3 text-sm">
+                <div className="flex items-center gap-2 font-medium text-sky-800 mb-2">
+                  <History className="w-4 h-4 shrink-0" />
+                  {hist.length} staged historical record{hist.length > 1 ? 's' : ''} may match
+                </div>
+                {hist.slice(0, 5).map(i => (
+                  <div key={i.IdentityKey} className="flex items-center justify-between text-xs text-sky-900 mb-1">
+                    <span>
+                      <strong>{i.SourceName}</strong>
+                      {i.DOB ? ` — DOB ${i.DOB}` : ' — no DOB'}
+                      {i.Events > 0 ? ` — ${i.Events} record${i.Events > 1 ? 's' : ''}` : ''}
+                    </span>
+                    <button type="button" onClick={() => navigate(`/reconciliation?search=${encodeURIComponent(i.SourceName)}`)}
+                      className="text-sky-700 hover:underline ml-2 shrink-0">Review →</button>
+                  </div>
+                ))}
+                <p className="text-[11px] text-sky-700 mt-1.5">
+                  An exact name + DOB match links automatically when you save. Others stay in Data Review for you to confirm.
+                </p>
+              </div>
+            );
+          })()}
 
           <div className="flex gap-3 pt-2">
             <button type="button" onClick={onClose}
