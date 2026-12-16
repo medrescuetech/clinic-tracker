@@ -78,6 +78,17 @@ def main():
         updated = patch['import'] + '\n' + updated
     if patch['mount'] not in updated:
         updated = updated.replace(anchor, anchor + '\n' + patch['mount'])
+    applied, skipped = [], []
+    for rep in patch.get('replacements', []):
+        expected = rep.get('count', 1)
+        found = updated.count(rep['find'])
+        if found != expected:
+            if rep.get('required', True):
+                raise ValueError('Server patch %r expected %d occurrence(s), found %d; no changes made' % (rep.get('name', rep['find'][:40]), expected, found))
+            skipped.append(rep.get('name', rep['find'][:40]))
+            continue
+        updated = updated.replace(rep['find'], rep['replace'])
+        applied.append(rep.get('name', rep['find'][:40]))
     check = subprocess.run(['node', '--input-type=module', '--check'], input=updated, universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if check.returncode:
         raise ValueError('Server syntax validation failed: ' + check.stderr)
@@ -88,7 +99,7 @@ def main():
     for relative in changes:
         if not inside((app / relative).resolve(), app):
             raise ValueError('Update would escape application directory')
-    summary = {'mode': 'APPLY' if args.apply else 'DRY_RUN', 'files': list(changes), 'preserved': ['root index.html routing workaround', '.htaccess', 'environment configuration', 'uploads', 'application database', 'accounts', 'other existing server source changes']}
+    summary = {'mode': 'APPLY' if args.apply else 'DRY_RUN', 'files': list(changes), 'server_patches': {'applied': applied, 'skipped': skipped}, 'preserved': ['root index.html routing workaround', '.htaccess', 'environment configuration', 'uploads', 'application database', 'accounts', 'other existing server source changes']}
     if args.apply:
         if not args.backup_dir:
             raise ValueError('--apply requires a new private --backup-dir outside the application directory')
@@ -145,7 +156,62 @@ def main():
         shutil.copy2(review / name, output / 'data' / name)
     index = (app / 'server' / 'index.js').read_text(encoding='utf-8')
     mount = index.split("app.use('/api/reconciliation',", 1)[1].split('\n\nif (SERVE_FRONTEND)', 1)[0]
-    patch = {'import': "import { reconciliationRouter } from './reconciliation.js';", 'mount': "app.use('/api/reconciliation'," + mount}
+    # Text replacements applied to the deployed server/index.js. `find` must
+    # match the PRE-UPDATE production code; `count` guards against drift.
+    replacements = [
+        {
+            'name': 'site-tz-helper',
+            'find': "const PORT = parseInt(process.env.PORT || '8080', 10);",
+            'replace': "const PORT = parseInt(process.env.PORT || '8080', 10);\n"
+                       "const SITE_TZ = process.env.SITE_TZ || 'Australia/Perth';\n"
+                       "const siteToday = (offsetDays = 0) =>\n"
+                       "  new Intl.DateTimeFormat('en-CA', { timeZone: SITE_TZ }).format(new Date(Date.now() + offsetDays * 86400000));",
+            'count': 1,
+        },
+        {
+            'name': 'site-today',
+            'find': "const today = new Date().toISOString().split('T')[0];",
+            'replace': "const today = siteToday();",
+            'count': 3,
+        },
+        {
+            'name': 'site-week-ago',
+            'find': "const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];",
+            'replace': "const weekAgo = siteToday(-7);",
+            'count': 1,
+        },
+        {
+            'name': 'site-month-ago',
+            'find': "const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];",
+            'replace': "const monthAgo = siteToday(-30);",
+            'count': 1,
+        },
+        {
+            'name': 'site-confirmatory-date',
+            'find': "confirmatoryResultDate || new Date().toISOString().split('T')[0]",
+            'replace': "confirmatoryResultDate || siteToday()",
+            'count': 2,
+        },
+        {
+            'name': 'site-target-date',
+            'find': "const targetDate = date || new Date().toISOString().split('T')[0];",
+            'replace': "const targetDate = date || siteToday();",
+            'count': 1,
+        },
+        {
+            'name': 'site-end-date',
+            'find': "const endDate = new Date();\n  endDate.setDate(endDate.getDate() + parseInt(days));",
+            'replace': "const endDate = siteToday(parseInt(days) || 7);",
+            'count': 1,
+        },
+        {
+            'name': 'site-end-date-bound',
+            'find': "endDate.toISOString().split('T')[0]",
+            'replace': "endDate",
+            'count': 1,
+        },
+    ]
+    patch = {'import': "import { reconciliationRouter } from './reconciliation.js';", 'mount': "app.use('/api/reconciliation'," + mount, 'replacements': replacements}
     (output / 'patch.json').write_text(json.dumps(patch), encoding='utf-8')
     (output / 'apply-live-review.py').write_text(INSTALLER, encoding='utf-8')
     with zipfile.ZipFile(output / 'clinic-live-review-update.zip', 'w', zipfile.ZIP_DEFLATED) as archive:

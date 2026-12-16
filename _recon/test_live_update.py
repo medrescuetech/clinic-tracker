@@ -17,7 +17,7 @@ class LiveUpdateTests(unittest.TestCase):
             (update / 'payload' / 'dist').mkdir()
             (app / 'server').mkdir(parents=True)
             (app / 'dist').mkdir()
-            original = 'const app = {use() {}}; const requestLogger = () => {};\napp.use(requestLogger);\n'
+            original = 'const app = {use() {}}; const requestLogger = () => {};\napp.use(requestLogger);\nconst today = new Date().toISOString();\n'
             (app / 'server' / 'index.js').write_text(original)
             (app / 'dist' / 'index.html').write_text('previous built frontend')
             (app / '.htaccess').write_text('passenger settings')
@@ -25,7 +25,14 @@ class LiveUpdateTests(unittest.TestCase):
             (app / 'index.html.bak').write_text('source index routing workaround')
             (update / 'payload' / 'server' / 'reconciliation.js').write_text('export const example = true;')
             (update / 'payload' / 'dist' / 'index.html').write_text('new built frontend')
-            (update / 'patch.json').write_text(json.dumps({'import': "import { example } from './reconciliation.js';", 'mount': "app.use('/api/reconciliation', example);"}))
+            (update / 'patch.json').write_text(json.dumps({
+                'import': "import { example } from './reconciliation.js';",
+                'mount': "app.use('/api/reconciliation', example);",
+                'replacements': [
+                    {'name': 'today-fix', 'find': "const today = new Date().toISOString();", 'replace': "const today = siteToday();", 'count': 1},
+                    {'name': 'optional-miss', 'find': 'not-present', 'replace': 'x', 'count': 1, 'required': False},
+                ],
+            }))
             installer = update / 'apply-live-review.py'
             installer.write_text(INSTALLER)
             backup = root / 'backup'
@@ -37,6 +44,7 @@ class LiveUpdateTests(unittest.TestCase):
             result = subprocess.run(command + ['--apply'], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('/api/reconciliation', (app / 'server' / 'index.js').read_text())
+            self.assertIn('siteToday()', (app / 'server' / 'index.js').read_text())
             self.assertEqual((app / 'dist' / 'index.html').read_text(), 'new built frontend')
             self.assertEqual((app / '.htaccess').read_text(), 'passenger settings')
             self.assertEqual((app / '.env').read_text(), 'unchanged test fixture')

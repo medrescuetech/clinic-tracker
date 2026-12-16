@@ -23,6 +23,11 @@ import { reconciliationRouter } from './reconciliation.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = parseInt(process.env.PORT || '8080', 10);
+// Site timezone for "today" calculations — the host may run in UTC/US time.
+// Override per instance with SITE_TZ (IANA name, e.g. 'Australia/Perth').
+const SITE_TZ = process.env.SITE_TZ || 'Australia/Perth';
+const siteToday = (offsetDays = 0) =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: SITE_TZ }).format(new Date(Date.now() + offsetDays * 86400000));
 const JWT_SECRET = process.env.JWT_SECRET || 'aod-tracker-secret-key-change-in-production';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || (process.env.NODE_ENV === 'production' ? null : 'admin123');
 
@@ -2665,7 +2670,7 @@ app.post('/api/pending/:id/lab-result', (req, res) => {
       DeclaredMedications = ?, MedicationReviewStatus = ?, MedicationReviewNotes = ?,
       FinalDrugOutcome = ?, TestStatus = ?, IsPending = 0
     WHERE TestID = ?
-  `, [confirmatoryResult, confirmatoryResultDate || new Date().toISOString().split('T')[0], 
+  `, [confirmatoryResult, confirmatoryResultDate || siteToday(), 
       detectedSubstances, declaredMedications, medicationReviewStatus, notes,
       finalDrugOutcome, newStatus, pending.TestID]);
   
@@ -2738,7 +2743,7 @@ app.post('/api/tests/:id/lab-result', (req, res) => {
     LabDrugDetails=?, Creatinine=?, LabComments=?,
     FinalDrugOutcome=?, OverallAODResult=?, TestStatus=?, IsPending=0, UpdatedAt=CURRENT_TIMESTAMP
     WHERE TestID=?`,
-    [confirmatoryResult, confirmatoryResultDate || new Date().toISOString().split('T')[0],
+    [confirmatoryResult, confirmatoryResultDate || siteToday(),
      detectedSubstances, declaredMedications, medicationReviewStatus, medicationReviewNotes,
      labDrugDetails, creatinine, labComments,
      finalDrugOutcome, computeOverallAODResult(finalDrugOutcome, test.FinalBACOutcome), newStatus, req.params.id]);
@@ -4335,9 +4340,9 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
 });
 
 app.get('/api/reports/dashboard', (req, res) => {
-  const today = new Date().toISOString().split('T')[0];
-  const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-  const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const today = siteToday();
+  const weekAgo = siteToday(-7);
+  const monthAgo = siteToday(-30);
   
   const todayStats = queryOne(`
     SELECT COUNT(*) as count FROM AODTest WHERE TestDate = ?
@@ -6746,7 +6751,7 @@ app.get('/api/random-lists/:listId/entries', (req, res) => {
 
 // Get today's pending random tests (combined day/night)
 app.get('/api/random-lists/today/pending', (req, res) => {
-  const today = new Date().toISOString().split('T')[0];
+  const today = siteToday();
   
   const entries = query(`
     SELECT e.*, l.Shift, l.ListDate, p.FullName as MatchedPersonName
@@ -7504,9 +7509,8 @@ app.get('/api/review-appointments', (req, res) => {
 // Get upcoming reviews for dashboard (next 7 days by default)
 app.get('/api/review-appointments/upcoming', (req, res) => {
   const { days = 7, date } = req.query;
-  const targetDate = date || new Date().toISOString().split('T')[0];
-  const endDate = new Date();
-  endDate.setDate(endDate.getDate() + parseInt(days));
+  const targetDate = date || siteToday();
+  const endDate = siteToday(parseInt(days) || 7);
   
   try {
     const appointments = query(`
@@ -7520,7 +7524,7 @@ app.get('/api/review-appointments/upcoming', (req, res) => {
       WHERE ra.AppointmentDate >= ? AND ra.AppointmentDate <= ?
         AND ra.Status = 'Scheduled'
       ORDER BY ra.AppointmentDate, ra.TimeSlot, p.FullName
-    `, [targetDate, endDate.toISOString().split('T')[0]]);
+    `, [targetDate, endDate]);
     res.json(appointments);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -8806,7 +8810,7 @@ ensureColumn('ComplianceCheck', 'FormUrl', 'FormUrl TEXT');
 app.get('/api/checks', (req, res) => {
   try {
     const checks = query(`SELECT * FROM ComplianceCheck ORDER BY IsActive DESC, Name`);
-    const today = new Date().toISOString().split('T')[0];
+    const today = siteToday();
     const result = checks.map(c => {
       const last = queryOne(
         `SELECT CompletedDate, CompletedBy FROM CheckCompletion
