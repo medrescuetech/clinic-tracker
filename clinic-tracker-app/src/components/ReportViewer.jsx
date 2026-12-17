@@ -168,6 +168,15 @@ export default function ReportViewer({ reportId, reportName, data, params, isCus
   async function handleExcel() {
     setExporting(true);
     try {
+      if (reportId === 'tc-site-weekly') {
+        const { exportTcWeeklyTemplate } = await import('../services/tcWeeklyExcel');
+        await exportTcWeeklyTemplate({
+          weekEnding: params?.endDate,
+          dayShift: staff.outgoing,
+          nightShift: staff.incoming,
+        });
+        return;
+      }
       const XLSX = await import('xlsx');
       const wb = XLSX.utils.book_new();
       const addSheet = (name, rows) => {
@@ -293,12 +302,12 @@ ${body || '<p>No data for this report.</p>'}
         {showStaffFields && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-5 p-4 bg-blue-50 border border-blue-100 rounded-xl">
             <div>
-              <label className="block text-xs font-medium text-blue-800 mb-1">Outgoing medics (current staff)</label>
+              <label className="block text-xs font-medium text-blue-800 mb-1">Day shift medics (outgoing)</label>
               <input type="text" value={staff.outgoing} onChange={updateStaff('outgoing')}
                 placeholder="e.g. J Smith, A Jones" className="w-full px-3 py-2 border border-blue-200 rounded-lg text-sm bg-white" />
             </div>
             <div>
-              <label className="block text-xs font-medium text-blue-800 mb-1">Incoming crew</label>
+              <label className="block text-xs font-medium text-blue-800 mb-1">Night shift medics (incoming)</label>
               <input type="text" value={staff.incoming} onChange={updateStaff('incoming')}
                 placeholder="e.g. K Brown" className="w-full px-3 py-2 border border-blue-200 rounded-lg text-sm bg-white" />
             </div>
