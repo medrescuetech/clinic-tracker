@@ -81,7 +81,8 @@ def main():
     applied, skipped = [], []
     for rep in patch.get('replacements', []):
         expected = rep.get('count', 1)
-        if rep['replace'] in updated:
+        marker = rep.get('marker', rep['replace'])
+        if marker in updated:
             skipped.append(rep.get('name', rep['find'][:40]) + ' (already applied)')
             continue
         found = updated.count(rep['find'])
@@ -165,6 +166,7 @@ def main():
         {
             'name': 'site-tz-helper',
             'find': "const PORT = parseInt(process.env.PORT || '8080', 10);",
+            'marker': "const SITE_TZ = process.env.SITE_TZ",
             'replace': "const PORT = parseInt(process.env.PORT || '8080', 10);\n"
                        "const SITE_TZ = process.env.SITE_TZ || 'Australia/Perth';\n"
                        "const siteToday = (offsetDays = 0) =>\n"
@@ -211,6 +213,7 @@ def main():
             'name': 'site-end-date-bound',
             'find': "endDate.toISOString().split('T')[0]",
             'replace': "endDate",
+            'marker': ", [targetDate, endDate]);",
             'count': 1,
         },
         # Route-ordering fix: /api/users/:id shadowed /api/users/roles and
@@ -229,6 +232,7 @@ def main():
             'find': "app.put('/api/users/:id', (req, res) => {",
             'replace': "app.put('/api/users/:id', (req, res, next) => {\n"
                        "  if (req.params.id === 'me') return next();",
+            'marker': "app.put('/api/users/:id', (req, res, next) => {",
             'count': 2,
         },
     ]
