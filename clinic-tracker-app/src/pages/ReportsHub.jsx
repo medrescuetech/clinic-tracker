@@ -220,8 +220,8 @@ export default function ReportsHub() {
   const [saveModalOpen,     setSaveModalOpen]    = useState(false);
   const [saveTarget,        setSaveTarget]       = useState(null); // { reportId, config }
   const [dateRange, setDateRange] = useState({
-    start: format(startOfMonth(new Date()), 'yyyy-MM-dd'),
-    end:   format(endOfMonth(new Date()),   'yyyy-MM-dd'),
+    start: format(startOfWeek(new Date(), { weekStartsOn: 1 }), 'yyyy-MM-dd'),
+    end:   format(endOfWeek(new Date(), { weekStartsOn: 1 }),   'yyyy-MM-dd'),
   });
 
   const [searchParams] = useSearchParams();
