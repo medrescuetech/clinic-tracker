@@ -4,7 +4,8 @@ import { readFileSync, writeFileSync, copyFileSync, statSync, createReadStream, 
 import { dirname, join, extname } from 'path';
 import { fileURLToPath } from 'url';
 import {
-  initDb, getRawDb, query, queryOne, run, exec,
+  initDb, getRawDb, dbType, query, queryOne, run, exec,
+  queryAsync, queryOneAsync, runAsync,
   ensureColumn, saveDb, forceSaveDb
 } from './db.js';
 import bcrypt from 'bcryptjs';
@@ -22,6 +23,17 @@ import { reconciliationRouter } from './reconciliation.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
+
+// Express 4 does not forward rejected async handlers to error middleware.
+const asyncHandler = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+for (const method of ['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'all']) {
+  const register = app[method].bind(app);
+  app[method] = (path, ...handlers) => register(
+    path,
+    ...handlers.map(handler => typeof handler === 'function' ? asyncHandler(handler) : handler)
+  );
+}
+
 const PORT = parseInt(process.env.PORT || '8080', 10);
 // Site timezone for "today" calculations — the host may run in UTC/US time.
 // Override per instance with SITE_TZ (IANA name, e.g. 'Australia/Perth').
@@ -78,7 +90,11 @@ function buildNameSearchSQL(columnName, patterns) {
 
 // Initialise database (sql.js SQLite or MSSQL connection pool)
 await initDb();
-const db = getRawDb(); // raw driver for DDL / migration statements
+const db = getRawDb(); // raw driver for SQLite DDL / reconciliation routes
+
+// SQLite startup schema/migrations are intentionally skipped under MSSQL.
+// Azure SQL is provisioned from server/database/schema-mssql.sql instead.
+if (dbType() === 'sqlite') {
 
 // Run schema (use exec for multi-statement SQL, wrapped in try-catch for partial failures)
 const schema = readFileSync(join(__dirname, 'database', 'schema.sql'), 'utf-8');
@@ -301,7 +317,7 @@ try {
       needsMigration = true;
     }
   }
-  
+
   if (needsMigration) {
     logger.startup('Migrating PatientEvent table to new schema...');
     try { run(`DROP TABLE IF EXISTS PatientEvent_old`); } catch (e) {}
@@ -744,6 +760,7 @@ for (const u of seedESOUnits) {
 try { run(`DELETE FROM ESOCertUnit WHERE UnitID NOT IN (SELECT MIN(UnitID) FROM ESOCertUnit GROUP BY Name)`); } catch {}
 
 saveDb();
+}
 
 // ============================================
 // FILE UPLOAD CONFIGURATION
@@ -807,9 +824,9 @@ if (SERVE_FRONTEND) {
 // EMPLOYER CLASSIFICATION HELPER
 // ============================================
 // Get configured employer categories from admin settings
-function getEmployerCategories() {
+async function getEmployerCategories() {
   try {
-    const settings = queryOne(`SELECT SettingValue FROM AppSettings WHERE SettingKey = 'admin'`);
+    const settings = await queryOneAsync(`SELECT SettingValue FROM AppSettings WHERE SettingKey = 'admin'`);
     if (settings?.SettingValue) {
       const parsed = JSON.parse(settings.SettingValue);
       if (parsed.employerCategories && parsed.employerCategories.length >= 2) {
@@ -825,8 +842,8 @@ function getEmployerCategories() {
 // Otherwise = Second category (Contractor)
 const EMPLOYEE_PATTERNS = [/saipem/i, /clough/i, /scjv/i];
 
-function classifyEmployer(companyName) {
-  const categories = getEmployerCategories();
+async function classifyEmployer(companyName) {
+  const categories = await getEmployerCategories();
   if (!companyName) return categories[1]; // Default to second category (Contractor)
   for (const pattern of EMPLOYEE_PATTERNS) {
     if (pattern.test(companyName)) {
@@ -839,11 +856,11 @@ function classifyEmployer(companyName) {
 // Expand a list of employer IDs to include all employers that have been merged INTO them.
 // This ensures that filtering by a canonical employer also captures people whose EmployerID
 // still points at an old merged-away employer record.
-function expandEmployerIds(ids) {
+async function expandEmployerIds(ids) {
   if (!ids || ids.length === 0) return ids;
   const canonicalSet = new Set(ids.map(Number));
   // Find all employers that have MergedIntoEmployerID pointing at any of our selected IDs
-  const merged = query(
+  const merged = await queryAsync(
     `SELECT EmployerID FROM Employer WHERE MergedIntoEmployerID IN (${ids.map(() => '?').join(',')})`,
     ids
   );
@@ -853,36 +870,36 @@ function expandEmployerIds(ids) {
 
 // Build an employer filter string from a comma-separated "employers" query param,
 // expanding merged children so canonical-employer selection captures all linked people.
-function buildEmployerFilter(employersParam) {
+async function buildEmployerFilter(employersParam) {
   if (!employersParam) return { filter: '', ids: null };
   const raw = employersParam.split(',').map(id => parseInt(id)).filter(id => !isNaN(id));
   if (!raw.length) return { filter: '', ids: null };
-  const ids = expandEmployerIds(raw);
+  const ids = await expandEmployerIds(raw);
   return { filter: `AND p.EmployerID IN (${ids.join(',')})`, ids };
 }
 
 // Resolve employer - if merged, return the canonical employer
-function resolveEmployer(employerId) {
+async function resolveEmployer(employerId) {
   if (!employerId) return null;
-  let employer = queryOne('SELECT * FROM Employer WHERE EmployerID = ?', [employerId]);
+  let employer = await queryOneAsync('SELECT * FROM Employer WHERE EmployerID = ?', [employerId]);
   if (employer?.MergedIntoEmployerID) {
-    employer = queryOne('SELECT * FROM Employer WHERE EmployerID = ?', [employer.MergedIntoEmployerID]);
+    employer = await queryOneAsync('SELECT * FROM Employer WHERE EmployerID = ?', [employer.MergedIntoEmployerID]);
   }
   return employer;
 }
 
 // Find employer by name, checking CompanyName, AlsoKnownAs, and EmployerAlias table
-function findEmployerByName(companyName) {
+async function findEmployerByName(companyName) {
   if (!companyName || companyName.trim() === '') return null;
   const name = companyName.trim();
   const lowerName = name.toLowerCase();
-  
+
   // Check primary CompanyName (case-insensitive)
-  let employer = queryOne('SELECT * FROM Employer WHERE LOWER(CompanyName) = LOWER(?) AND (MergedIntoEmployerID IS NULL OR MergedIntoEmployerID = 0)', [name]);
+  let employer = await queryOneAsync('SELECT * FROM Employer WHERE LOWER(CompanyName) = LOWER(?) AND (MergedIntoEmployerID IS NULL OR MergedIntoEmployerID = 0)', [name]);
   if (employer) return employer;
-  
+
   // Check AlsoKnownAs field (comma-separated aliases, case-insensitive)
-  const allEmployers = query('SELECT * FROM Employer WHERE (MergedIntoEmployerID IS NULL OR MergedIntoEmployerID = 0)');
+  const allEmployers = await queryAsync('SELECT * FROM Employer WHERE (MergedIntoEmployerID IS NULL OR MergedIntoEmployerID = 0)');
   for (const emp of allEmployers) {
     if (emp.AlsoKnownAs) {
       const aliases = emp.AlsoKnownAs.split(',').map(a => a.trim().toLowerCase()).filter(Boolean);
@@ -891,60 +908,60 @@ function findEmployerByName(companyName) {
       }
     }
   }
-  
+
   // Check EmployerAlias table
-  const aliasMatch = queryOne(`
+  const aliasMatch = await queryOneAsync(`
     SELECT e.* FROM Employer e
     JOIN EmployerAlias ea ON e.EmployerID = ea.EmployerID
     WHERE LOWER(ea.AliasName) = LOWER(?) AND ea.IsActive = 1
     AND (e.MergedIntoEmployerID IS NULL OR e.MergedIntoEmployerID = 0)
   `, [name]);
   if (aliasMatch) return aliasMatch;
-  
+
   return null;
 }
 
 // Get or create employer by name, with automatic classification and alias checking
-function getOrCreateEmployer(companyName) {
+async function getOrCreateEmployer(companyName) {
   if (!companyName || companyName.trim() === '') return null;
-  
+
   const name = companyName.trim();
-  
+
   // Check if exists (including aliases)
-  let employer = findEmployerByName(name);
-  
+  let employer = await findEmployerByName(name);
+
   if (!employer) {
     // Create new employer with automatic classification
-    const category = classifyEmployer(name);
-    const result = run(`
+    const category = await classifyEmployer(name);
+    const result = await runAsync(`
       INSERT INTO Employer (CompanyName, Category, IsActive)
       VALUES (?, ?, 1)
     `, [name, category]);
-    
+
     employer = { EmployerID: result.lastInsertRowid, CompanyName: name, Category: category };
   }
-  
+
   // If this employer was merged into another, return the canonical one
   if (employer?.MergedIntoEmployerID) {
-    return resolveEmployer(employer.EmployerID);
+    return await resolveEmployer(employer.EmployerID);
   }
-  
+
   return employer;
 }
 
 // Create default admin if not exists, or reset password to current ADMIN_PASSWORD
-const adminRoleId = queryOne(`SELECT RoleID FROM Role WHERE LOWER(Name) = 'admin' OR LOWER(Name) = 'administrator' LIMIT 1`)?.RoleID || 1;
-const adminRow = queryOne("SELECT COUNT(*) as count FROM User WHERE Username = 'admin'");
+const adminRoleId = (await queryOneAsync(`SELECT RoleID FROM Role WHERE LOWER(Name) = 'admin' OR LOWER(Name) = 'administrator' LIMIT 1`))?.RoleID || 1;
+const adminRow = await queryOneAsync("SELECT COUNT(*) as count FROM User WHERE Username = 'admin'");
 const adminCount = adminRow?.count ?? 0;
 if (ADMIN_PASSWORD) {
   const adminHash = bcrypt.hashSync(ADMIN_PASSWORD, 10);
   if (adminCount === 0) {
-    run(`INSERT INTO User (Username, PasswordHash, FullName, FirstName, LastName, Email, RoleID, IsClinician)
+    await runAsync(`INSERT INTO User (Username, PasswordHash, FullName, FirstName, LastName, Email, RoleID, IsClinician)
          VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
       ['admin', adminHash, 'System Administrator', 'System', 'Administrator', 'admin@example.com', adminRoleId]);
     logger.startup('Default admin user created');
   } else {
-    run(`UPDATE User SET PasswordHash = ?, RoleID = ? WHERE Username = 'admin'`, [adminHash, adminRoleId]);
+    await runAsync(`UPDATE User SET PasswordHash = ?, RoleID = ? WHERE Username = 'admin'`, [adminHash, adminRoleId]);
     logger.startup('Admin password updated');
   }
 } else if (adminCount === 0) {
@@ -984,13 +1001,13 @@ forceSaveDb(); // initial flush after schema setup
 app.use(cors());
 app.use(express.json());
 app.use(requestLogger);
-app.use('/api/reconciliation', reconciliationRouter(db, (req, res, next) => {
+app.use('/api/reconciliation', reconciliationRouter(db, async (req, res, next) => {
   if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) return res.status(503).json({ error: 'Review requires a configured JWT secret' });
   try {
     const header = req.headers.authorization || '';
     if (!header.startsWith('Bearer ')) return res.status(401).json({ error: 'Sign in to review imported data' });
     const payload = jwt.verify(header.slice(7), JWT_SECRET);
-    const user = queryOne('SELECT u.UserID,r.Name,r.Permissions FROM User u JOIN Role r ON r.RoleID=u.RoleID WHERE u.UserID=? AND u.IsActive=1', [payload.userId]);
+    const user = await queryOneAsync('SELECT u.UserID,r.Name,r.Permissions FROM User u JOIN Role r ON r.RoleID=u.RoleID WHERE u.UserID=? AND u.IsActive=1', [payload.userId]);
     if (!user) return res.status(401).json({ error: 'Active account required' });
     if (!['admin', 'administrator'].includes(user.Name.toLowerCase()) && !JSON.parse(user.Permissions || '[]').includes('all')) return res.status(403).json({ error: 'Administrator access required' });
     req.user = { userId: user.UserID };
@@ -1003,8 +1020,8 @@ if (SERVE_FRONTEND) {
 }
 
 // Audit logging helper (userId is optional now)
-function logAudit(userId, action, recordType, recordId, description, oldValues = null, newValues = null) {
-  run(`INSERT INTO AuditLog (UserID, Action, RecordType, RecordID, Description, OldValues, NewValues)
+async function logAudit(userId, action, recordType, recordId, description, oldValues = null, newValues = null) {
+  await runAsync(`INSERT INTO AuditLog (UserID, Action, RecordType, RecordID, Description, OldValues, NewValues)
     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [userId, action, recordType, recordId, description,
     oldValues ? JSON.stringify(oldValues) : null,
@@ -1013,10 +1030,10 @@ function logAudit(userId, action, recordType, recordId, description, oldValues =
 }
 
 // Generate test number
-function generateTestNumber() {
+async function generateTestNumber() {
   const date = new Date();
   const prefix = `AOD-${date.getFullYear()}${String(date.getMonth()+1).padStart(2,'0')}${String(date.getDate()).padStart(2,'0')}`;
-  const last = queryOne(`SELECT TestNumber FROM AODTest WHERE TestNumber LIKE ? ORDER BY TestNumber DESC LIMIT 1`, [`${prefix}%`]);
+  const last = await queryOneAsync(`SELECT TestNumber FROM AODTest WHERE TestNumber LIKE ? ORDER BY TestNumber DESC LIMIT 1`, [`${prefix}%`]);
   const seq = last ? parseInt(last.TestNumber.split('-').pop()) + 1 : 1;
   return `${prefix}-${String(seq).padStart(3,'0')}`;
 }
@@ -1026,15 +1043,15 @@ const COMPLIANCE_DEFAULTS = {
   'require_coc_uploads': 'false',
 };
 for (const [key, value] of Object.entries(COMPLIANCE_DEFAULTS)) {
-  const existing = queryOne('SELECT ConfigKey FROM SystemConfig WHERE ConfigKey = ?', [key]);
-  if (!existing) run('INSERT INTO SystemConfig (ConfigKey, ConfigValue, Description) VALUES (?, ?, ?)',
+  const existing = await queryOneAsync('SELECT ConfigKey FROM SystemConfig WHERE ConfigKey = ?', [key]);
+  if (!existing) await runAsync('INSERT INTO SystemConfig (ConfigKey, ConfigValue, Description) VALUES (?, ?, ?)',
     [key, value, 'Require Chain of Custody PDF uploads for non-negative results']);
 }
 
 // Public config (non-sensitive settings readable without admin auth)
-app.get('/api/config', (req, res) => {
+app.get('/api/config', async (req, res) => {
   const PUBLIC_KEYS = ['require_coc_uploads'];
-  const rows = query(`SELECT ConfigKey, ConfigValue FROM SystemConfig WHERE ConfigKey IN (${PUBLIC_KEYS.map(() => '?').join(',')})`, PUBLIC_KEYS);
+  const rows = await queryAsync(`SELECT ConfigKey, ConfigValue FROM SystemConfig WHERE ConfigKey IN (${PUBLIC_KEYS.map(() => '?').join(',')})`, PUBLIC_KEYS);
   const config = {};
   for (const row of rows) config[row.ConfigKey] = row.ConfigValue;
   // Fill in defaults for any missing keys
@@ -1051,9 +1068,9 @@ app.get('/api/auth/config', (req, res) => {
   res.json({ secureLogin: SECURE_LOGIN });
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const { username, password } = req.body;
-  const user = queryOne(`
+  const user = await queryOneAsync(`
     SELECT u.*, r.Name as RoleName, r.Permissions
     FROM User u
     LEFT JOIN Role r ON u.RoleID = r.RoleID
@@ -1065,12 +1082,12 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(401).json({ error: 'Invalid username or password' });
   }
 
-  run('UPDATE User SET LastLogin = CURRENT_TIMESTAMP WHERE UserID = ?', [user.UserID]);
-  logAudit(user.UserID, 'LOGIN', 'User', user.UserID, `User ${username} logged in`);
+  await runAsync('UPDATE User SET LastLogin = CURRENT_TIMESTAMP WHERE UserID = ?', [user.UserID]);
+  await logAudit(user.UserID, 'LOGIN', 'User', user.UserID, `User ${username} logged in`);
   logger.auth('Login', true, { username, ip: req.ip });
 
   const roleName = (user.RoleName || 'user').toLowerCase();
-  const sessionTimeout = parseInt(queryOne("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'SESSION_TIMEOUT'")?.ConfigValue || '480', 10);
+  const sessionTimeout = parseInt((await queryOneAsync("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'SESSION_TIMEOUT'"))?.ConfigValue || '480', 10);
   const token = jwt.sign({
     userId: user.UserID,
     username: user.Username,
@@ -1097,14 +1114,14 @@ app.post('/api/auth/login', (req, res) => {
   });
 });
 
-app.get('/api/auth/me', (req, res) => {
+app.get('/api/auth/me', async (req, res) => {
   const authHeader = req.headers['authorization'];
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'No token provided' });
   }
   try {
     const payload = jwt.verify(authHeader.slice(7), JWT_SECRET);
-    const user = queryOne(`
+    const user = await queryOneAsync(`
       SELECT u.UserID, u.Username, u.FullName, u.FirstName, u.LastName, u.Email,
              u.IsClinician, u.UniqueID, u.Credentials, u.DisplayName,
              r.Name as RoleName, r.Permissions
@@ -1123,34 +1140,34 @@ app.get('/api/auth/me', (req, res) => {
 // TEST TYPE CRUD ROUTES
 // ============================================
 
-app.get('/api/test-types', (req, res) => {
-  try { res.json(query('SELECT * FROM TestType ORDER BY Name')); }
+app.get('/api/test-types', async (req, res) => {
+  try { res.json(await queryAsync('SELECT * FROM TestType ORDER BY Name')); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/test-types', (req, res) => {
+app.post('/api/test-types', async (req, res) => {
   const { name, code, description } = req.body;
   if (!name || !code) return res.status(400).json({ error: 'Name and code are required' });
   try {
-    const r = run('INSERT INTO TestType (Name, Code, Description, IsActive) VALUES (?, ?, ?, 1)',
+    const r = await runAsync('INSERT INTO TestType (Name, Code, Description, IsActive) VALUES (?, ?, ?, 1)',
       [name.trim(), code.trim().toUpperCase(), description || null]);
     res.json({ id: r.lastInsertRowid, message: 'Created' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.put('/api/test-types/:id', (req, res) => {
+app.put('/api/test-types/:id', async (req, res) => {
   const { name, code, description, isActive } = req.body;
   if (!name || !code) return res.status(400).json({ error: 'Name and code are required' });
   try {
-    run('UPDATE TestType SET Name=?, Code=?, Description=?, IsActive=? WHERE TestTypeID=?',
+    await runAsync('UPDATE TestType SET Name=?, Code=?, Description=?, IsActive=? WHERE TestTypeID=?',
       [name.trim(), code.trim().toUpperCase(), description || null, isActive !== false ? 1 : 0, req.params.id]);
     res.json({ message: 'Updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.delete('/api/test-types/:id', (req, res) => {
+app.delete('/api/test-types/:id', async (req, res) => {
   try {
-    run('UPDATE TestType SET IsActive=0 WHERE TestTypeID=?', [req.params.id]);
+    await runAsync('UPDATE TestType SET IsActive=0 WHERE TestTypeID=?', [req.params.id]);
     res.json({ message: 'Deactivated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1161,8 +1178,8 @@ app.delete('/api/test-types/:id', (req, res) => {
 
 // Health check endpoint (for monitoring and tests)
 app.get('/api/health', (req, res) => {
-  res.json({ 
-    status: 'ok', 
+  res.json({
+    status: 'ok',
     timestamp: new Date().toISOString(),
     version: '1.3.0'
   });
@@ -1172,14 +1189,14 @@ app.get('/api/health', (req, res) => {
 // LOOKUP DATA ROUTES
 // ============================================
 
-app.get('/api/lookups', (req, res) => {
-  const sexes = query('SELECT * FROM Sex');
-  const workerTypes = query('SELECT * FROM WorkerType');
-  const testTypes = query('SELECT * FROM TestType WHERE IsActive = 1');
-  const resultClassifications = query('SELECT * FROM ResultClassification');
-  const roles = query('SELECT RoleID, Name, Description FROM Role');
-  const config = query('SELECT ConfigKey, ConfigValue FROM SystemConfig');
-  
+app.get('/api/lookups', async (req, res) => {
+  const sexes = await queryAsync('SELECT * FROM Sex');
+  const workerTypes = await queryAsync('SELECT * FROM WorkerType');
+  const testTypes = await queryAsync('SELECT * FROM TestType WHERE IsActive = 1');
+  const resultClassifications = await queryAsync('SELECT * FROM ResultClassification');
+  const roles = await queryAsync('SELECT RoleID, Name, Description FROM Role');
+  const config = await queryAsync('SELECT ConfigKey, ConfigValue FROM SystemConfig');
+
   res.json({ sexes, workerTypes, testTypes, resultClassifications, roles, config });
 });
 
@@ -1187,7 +1204,7 @@ app.get('/api/lookups', (req, res) => {
 // EMPLOYER ROUTES
 // ============================================
 
-app.get('/api/employers', (req, res) => {
+app.get('/api/employers', async (req, res) => {
   const { category, active } = req.query;
   let sql = `SELECT e.*, (SELECT COUNT(*) FROM Person WHERE EmployerID = e.EmployerID) as WorkerCount
     FROM Employer e WHERE 1=1`;
@@ -1203,77 +1220,77 @@ app.get('/api/employers', (req, res) => {
     params.push(category);
   }
   sql += ' ORDER BY e.Category, e.CompanyName';
-  res.json(query(sql, params));
+  res.json(await queryAsync(sql, params));
 });
 
-app.post('/api/employers', (req, res) => {
+app.post('/api/employers', async (req, res) => {
   const { companyName, category, contactName, contactEmail, contactPhone, address } = req.body;
-  const result = run(`
+  const result = await runAsync(`
     INSERT INTO Employer (CompanyName, Category, ContactName, ContactEmail, ContactPhone, Address)
     VALUES (?, ?, ?, ?, ?, ?)
   `, [companyName, category || 'Contractor', contactName, contactEmail, contactPhone, address]);
-  logAudit(null, 'CREATE', 'Employer', result.lastInsertRowid, `Created employer: ${companyName}`);
+  await logAudit(null, 'CREATE', 'Employer', result.lastInsertRowid, `Created employer: ${companyName}`);
   res.json({ id: result.lastInsertRowid, message: 'Employer created' });
 });
 
-app.put('/api/employers/:id', (req, res) => {
+app.put('/api/employers/:id', async (req, res) => {
   const { companyName, category, contactName, contactEmail, contactPhone, address, isActive } = req.body;
-  
-  const old = queryOne('SELECT * FROM Employer WHERE EmployerID = ?', [req.params.id]);
-  
-  run(`
+
+  const old = await queryOneAsync('SELECT * FROM Employer WHERE EmployerID = ?', [req.params.id]);
+
+  await runAsync(`
     UPDATE Employer SET CompanyName=?, Category=?, ContactName=?, ContactEmail=?, ContactPhone=?, Address=?, IsActive=?, UpdatedAt=CURRENT_TIMESTAMP
     WHERE EmployerID=?
   `, [companyName, category, contactName, contactEmail, contactPhone, address, isActive ?? 1, req.params.id]);
-  
-  logAudit(null, 'UPDATE', 'Employer', req.params.id, `Updated employer: ${companyName}`, old, req.body);
+
+  await logAudit(null, 'UPDATE', 'Employer', req.params.id, `Updated employer: ${companyName}`, old, req.body);
   res.json({ message: 'Employer updated' });
 });
 
 // Merge employers - merge source employer(s) into target employer
-app.post('/api/employers/merge', (req, res) => {
+app.post('/api/employers/merge', async (req, res) => {
   const { targetEmployerId, sourceEmployerIds, addAlias } = req.body;
-  
+
   if (!targetEmployerId || !sourceEmployerIds || !Array.isArray(sourceEmployerIds) || sourceEmployerIds.length === 0) {
     return res.status(400).json({ error: 'targetEmployerId and sourceEmployerIds array are required' });
   }
-  
-  const target = queryOne('SELECT * FROM Employer WHERE EmployerID = ?', [targetEmployerId]);
+
+  const target = await queryOneAsync('SELECT * FROM Employer WHERE EmployerID = ?', [targetEmployerId]);
   if (!target) return res.status(404).json({ error: 'Target employer not found' });
-  
+
   try {
     for (const sourceId of sourceEmployerIds) {
       if (sourceId === targetEmployerId) continue; // Can't merge into self
-      
-      const source = queryOne('SELECT * FROM Employer WHERE EmployerID = ?', [sourceId]);
+
+      const source = await queryOneAsync('SELECT * FROM Employer WHERE EmployerID = ?', [sourceId]);
       if (!source) continue;
-      
+
       // Update all persons to point to target
-      run('UPDATE Person SET EmployerID = ? WHERE EmployerID = ?', [targetEmployerId, sourceId]);
-      
+      await runAsync('UPDATE Person SET EmployerID = ? WHERE EmployerID = ?', [targetEmployerId, sourceId]);
+
       // Update all AODTests to point to target
-      run('UPDATE AODTest SET PersonID = (SELECT PersonID FROM Person WHERE EmployerID = ?) WHERE PersonID IN (SELECT PersonID FROM Person WHERE EmployerID = ?)', [targetEmployerId, sourceId]);
-      
+      await runAsync('UPDATE AODTest SET PersonID = (SELECT PersonID FROM Person WHERE EmployerID = ?) WHERE PersonID IN (SELECT PersonID FROM Person WHERE EmployerID = ?)', [targetEmployerId, sourceId]);
+
       // Mark source as merged into target
-      run('UPDATE Employer SET MergedIntoEmployerID = ?, IsActive = 0, UpdatedAt = CURRENT_TIMESTAMP WHERE EmployerID = ?', 
+      await runAsync('UPDATE Employer SET MergedIntoEmployerID = ?, IsActive = 0, UpdatedAt = CURRENT_TIMESTAMP WHERE EmployerID = ?',
         [targetEmployerId, sourceId]);
-      
+
       // Add source company name as alias if requested
       if (addAlias !== false) {
         // Add to AlsoKnownAs on target
         const currentAKA = target.AlsoKnownAs || '';
         const newAKA = currentAKA ? `${currentAKA}, ${source.CompanyName}` : source.CompanyName;
-        run('UPDATE Employer SET AlsoKnownAs = ? WHERE EmployerID = ?', [newAKA, targetEmployerId]);
-        
+        await runAsync('UPDATE Employer SET AlsoKnownAs = ? WHERE EmployerID = ?', [newAKA, targetEmployerId]);
+
         // Also add as formal alias
         try {
-          run('INSERT INTO EmployerAlias (EmployerID, AliasName) VALUES (?, ?)', [targetEmployerId, source.CompanyName]);
+          await runAsync('INSERT INTO EmployerAlias (EmployerID, AliasName) VALUES (?, ?)', [targetEmployerId, source.CompanyName]);
         } catch (e) { /* Alias may already exist */ }
       }
-      
-      logAudit(null, 'MERGE', 'Employer', sourceId, `Merged ${source.CompanyName} into ${target.CompanyName}`, source, { targetId: targetEmployerId });
+
+      await logAudit(null, 'MERGE', 'Employer', sourceId, `Merged ${source.CompanyName} into ${target.CompanyName}`, source, { targetId: targetEmployerId });
     }
-    
+
     res.json({ message: 'Employers merged successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1281,26 +1298,26 @@ app.post('/api/employers/merge', (req, res) => {
 });
 
 // Add alias to an employer
-app.post('/api/employers/:id/aliases', (req, res) => {
+app.post('/api/employers/:id/aliases', async (req, res) => {
   const { aliasName } = req.body;
   if (!aliasName || !aliasName.trim()) {
     return res.status(400).json({ error: 'aliasName is required' });
   }
-  
-  const employer = queryOne('SELECT * FROM Employer WHERE EmployerID = ?', [req.params.id]);
+
+  const employer = await queryOneAsync('SELECT * FROM Employer WHERE EmployerID = ?', [req.params.id]);
   if (!employer) return res.status(404).json({ error: 'Employer not found' });
-  
+
   try {
-    run('INSERT INTO EmployerAlias (EmployerID, AliasName) VALUES (?, ?)', [req.params.id, aliasName.trim()]);
-    
+    await runAsync('INSERT INTO EmployerAlias (EmployerID, AliasName) VALUES (?, ?)', [req.params.id, aliasName.trim()]);
+
     // Also update AlsoKnownAs field
     const currentAKA = employer.AlsoKnownAs || '';
     const aliases = currentAKA.split(',').map(a => a.trim()).filter(Boolean);
     if (!aliases.includes(aliasName.trim())) {
       const newAKA = currentAKA ? `${currentAKA}, ${aliasName.trim()}` : aliasName.trim();
-      run('UPDATE Employer SET AlsoKnownAs = ? WHERE EmployerID = ?', [newAKA, req.params.id]);
+      await runAsync('UPDATE Employer SET AlsoKnownAs = ? WHERE EmployerID = ?', [newAKA, req.params.id]);
     }
-    
+
     res.json({ message: 'Alias added' });
   } catch (err) {
     if (err.message.includes('UNIQUE constraint failed')) {
@@ -1311,43 +1328,43 @@ app.post('/api/employers/:id/aliases', (req, res) => {
 });
 
 // Remove alias from an employer
-app.delete('/api/employers/:id/aliases/:aliasId', (req, res) => {
-  const alias = queryOne('SELECT * FROM EmployerAlias WHERE AliasID = ? AND EmployerID = ?', [req.params.aliasId, req.params.id]);
+app.delete('/api/employers/:id/aliases/:aliasId', async (req, res) => {
+  const alias = await queryOneAsync('SELECT * FROM EmployerAlias WHERE AliasID = ? AND EmployerID = ?', [req.params.aliasId, req.params.id]);
   if (!alias) return res.status(404).json({ error: 'Alias not found' });
-  
-  run('DELETE FROM EmployerAlias WHERE AliasID = ?', [req.params.aliasId]);
-  
+
+  await runAsync('DELETE FROM EmployerAlias WHERE AliasID = ?', [req.params.aliasId]);
+
   // Update AlsoKnownAs field
-  const employer = queryOne('SELECT * FROM Employer WHERE EmployerID = ?', [req.params.id]);
+  const employer = await queryOneAsync('SELECT * FROM Employer WHERE EmployerID = ?', [req.params.id]);
   if (employer?.AlsoKnownAs) {
     const aliases = employer.AlsoKnownAs.split(',').map(a => a.trim()).filter(a => a !== alias.AliasName);
-    run('UPDATE Employer SET AlsoKnownAs = ? WHERE EmployerID = ?', [aliases.join(', '), req.params.id]);
+    await runAsync('UPDATE Employer SET AlsoKnownAs = ? WHERE EmployerID = ?', [aliases.join(', '), req.params.id]);
   }
-  
+
   res.json({ message: 'Alias removed' });
 });
 
 // Get all aliases for an employer
-app.get('/api/employers/:id/aliases', (req, res) => {
-  const aliases = query('SELECT * FROM EmployerAlias WHERE EmployerID = ? AND IsActive = 1 ORDER BY AliasName', [req.params.id]);
+app.get('/api/employers/:id/aliases', async (req, res) => {
+  const aliases = await queryAsync('SELECT * FROM EmployerAlias WHERE EmployerID = ? AND IsActive = 1 ORDER BY AliasName', [req.params.id]);
   res.json(aliases);
 });
 
 // Unmerge an employer (restore a merged employer)
-app.post('/api/employers/:id/unmerge', (req, res) => {
-  const employer = queryOne('SELECT * FROM Employer WHERE EmployerID = ?', [req.params.id]);
+app.post('/api/employers/:id/unmerge', async (req, res) => {
+  const employer = await queryOneAsync('SELECT * FROM Employer WHERE EmployerID = ?', [req.params.id]);
   if (!employer) return res.status(404).json({ error: 'Employer not found' });
   if (!employer.MergedIntoEmployerID) return res.status(400).json({ error: 'Employer is not merged' });
-  
-  run('UPDATE Employer SET MergedIntoEmployerID = NULL, IsActive = 1, UpdatedAt = CURRENT_TIMESTAMP WHERE EmployerID = ?', [req.params.id]);
-  
-  logAudit(null, 'UNMERGE', 'Employer', req.params.id, `Restored ${employer.CompanyName} as independent employer`);
+
+  await runAsync('UPDATE Employer SET MergedIntoEmployerID = NULL, IsActive = 1, UpdatedAt = CURRENT_TIMESTAMP WHERE EmployerID = ?', [req.params.id]);
+
+  await logAudit(null, 'UNMERGE', 'Employer', req.params.id, `Restored ${employer.CompanyName} as independent employer`);
   res.json({ message: 'Employer restored' });
 });
 
 // Get merged employers list
-app.get('/api/employers/merged', (req, res) => {
-  const merged = query(`
+app.get('/api/employers/merged', async (req, res) => {
+  const merged = await queryAsync(`
     SELECT e.*, target.CompanyName as MergedIntoName
     FROM Employer e
     JOIN Employer target ON e.MergedIntoEmployerID = target.EmployerID
@@ -1368,7 +1385,7 @@ const getSurname = (fullName) => {
   return parts[parts.length - 1].toUpperCase();
 };
 
-app.get('/api/persons', (req, res) => {
+app.get('/api/persons', async (req, res) => {
   const { employerId, workerTypeId, search, activeOnly } = req.query;
 
   let sql = `
@@ -1400,16 +1417,16 @@ app.get('/api/persons', (req, res) => {
   }
 
   sql += ' ORDER BY p.FullName';
-  res.json(query(sql, params));
+  res.json(await queryAsync(sql, params));
 });
 
-app.post('/api/persons/import', (req, res) => {
+app.post('/api/persons/import', async (req, res) => {
   const { rows } = req.body;
   if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'No rows provided' });
 
-  const sexes       = query('SELECT SexID, Name FROM Sex');
-  const employers   = query('SELECT EmployerID, CompanyName FROM Employer');
-  const workerTypes = query('SELECT WorkerTypeID, Name FROM WorkerType');
+  const sexes       = await queryAsync('SELECT SexID, Name FROM Sex');
+  const employers   = await queryAsync('SELECT EmployerID, CompanyName FROM Employer');
+  const workerTypes = await queryAsync('SELECT WorkerTypeID, Name FROM WorkerType');
 
   const findByName = (arr, nameField, val) =>
     !val ? null : arr.find(r => r[nameField]?.toLowerCase() === val.trim().toLowerCase());
@@ -1417,7 +1434,7 @@ app.post('/api/persons/import', (req, res) => {
   let created = 0, updated = 0, skipped = 0;
   const errors = [];
 
-  rows.forEach((row, idx) => {
+  await Promise.all(rows.map(async (row, idx) => {
     const fullName = (row.FullName || row['Full Name'] || '').trim();
     if (!fullName) { errors.push({ row: idx + 1, error: 'Missing FullName' }); skipped++; return; }
 
@@ -1445,32 +1462,32 @@ app.post('/api/persons/import', (req, res) => {
 
     // Deduplicate: badge â†’ employee# â†’ name+DOB â†’ surname+DOB+employer â†’ name
     let existing = null;
-    if (badgeNumber)    existing = queryOne('SELECT PersonID, FullName FROM Person WHERE BadgeNumber = ?', [badgeNumber]);
-    if (!existing && employeeNumber) existing = queryOne('SELECT PersonID, FullName FROM Person WHERE EmployeeNumber = ?', [employeeNumber]);
-    if (!existing && dateOfBirth)    existing = queryOne('SELECT PersonID, FullName FROM Person WHERE LOWER(FullName)=LOWER(?) AND DateOfBirth=?', [fullName, dateOfBirth]);
+    if (badgeNumber)    existing = await queryOneAsync('SELECT PersonID, FullName FROM Person WHERE BadgeNumber = ?', [badgeNumber]);
+    if (!existing && employeeNumber) existing = await queryOneAsync('SELECT PersonID, FullName FROM Person WHERE EmployeeNumber = ?', [employeeNumber]);
+    if (!existing && dateOfBirth)    existing = await queryOneAsync('SELECT PersonID, FullName FROM Person WHERE LOWER(FullName)=LOWER(?) AND DateOfBirth=?', [fullName, dateOfBirth]);
     if (!existing && dateOfBirth && employerId) {
       // surname + DOB + employer match (catches name variations like "J Smith" vs "John Smith")
       const surname = getSurname(fullName);
       if (surname.length > 1) {
-        const surnameMatches = query(
+        const surnameMatches = (await queryAsync(
           'SELECT PersonID, FullName FROM Person WHERE DateOfBirth=? AND EmployerID=? AND IsActive=1',
           [dateOfBirth, employerId]
-        ).filter(p => getSurname(p.FullName) === surname);
+        )).filter(p => getSurname(p.FullName) === surname);
         if (surnameMatches.length === 1) existing = surnameMatches[0];
       }
     }
-    if (!existing)                   existing = queryOne('SELECT PersonID, FullName FROM Person WHERE LOWER(FullName)=LOWER(?)', [fullName]);
+    if (!existing)                   existing = await queryOneAsync('SELECT PersonID, FullName FROM Person WHERE LOWER(FullName)=LOWER(?)', [fullName]);
 
     try {
       if (existing) {
-        run(`UPDATE Person SET FullName=?, DateOfBirth=?, SexID=?, EmployerID=?, WorkerTypeID=?,
+        await runAsync(`UPDATE Person SET FullName=?, DateOfBirth=?, SexID=?, EmployerID=?, WorkerTypeID=?,
              BadgeNumber=?, EmployeeNumber=?, Department=?, Position=?, Email=?, Phone=?, IsActive=?, UpdatedAt=CURRENT_TIMESTAMP
              WHERE PersonID=?`,
           [fullName, dateOfBirth, sexId, employerId, workerTypeId,
            badgeNumber, employeeNumber, department, position, email, phone, isActive, existing.PersonID]);
         updated++;
       } else {
-        run(`INSERT INTO Person (FullName, DateOfBirth, SexID, EmployerID, WorkerTypeID, BadgeNumber, EmployeeNumber, Department, Position, Email, Phone, IsActive)
+        await runAsync(`INSERT INTO Person (FullName, DateOfBirth, SexID, EmployerID, WorkerTypeID, BadgeNumber, EmployeeNumber, Department, Position, Email, Phone, IsActive)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [fullName, dateOfBirth, sexId, employerId, workerTypeId, badgeNumber, employeeNumber, department, position, email, phone, isActive]);
         created++;
@@ -1479,45 +1496,45 @@ app.post('/api/persons/import', (req, res) => {
       errors.push({ row: idx + 1, name: fullName, error: e.message });
       skipped++;
     }
-  });
+  }));
 
-  logAudit(null, 'IMPORT', 'Person', null, `CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
+  await logAudit(null, 'IMPORT', 'Person', null, `CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
   res.json({ created, updated, skipped, errors, total: rows.length });
 });
 
-app.post('/api/persons', (req, res) => {
+app.post('/api/persons', async (req, res) => {
   const { fullName, dateOfBirth, sexId, employerId, workerTypeId, badgeNumber, employeeNumber, department, position, email, phone } = req.body;
-  
-  const result = run(`
+
+  const result = await runAsync(`
     INSERT INTO Person (FullName, DateOfBirth, SexID, EmployerID, WorkerTypeID, BadgeNumber, EmployeeNumber, Department, Position, Email, Phone)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `, [fullName, dateOfBirth, sexId, employerId, workerTypeId, badgeNumber, employeeNumber, department, position, email, phone]);
-  
-  logAudit(null, 'CREATE', 'Person', result.lastInsertRowid, `Created person: ${fullName}`);
+
+  await logAudit(null, 'CREATE', 'Person', result.lastInsertRowid, `Created person: ${fullName}`);
   res.json({ id: result.lastInsertRowid, message: 'Person created' });
 });
 
-app.put('/api/persons/:id', (req, res) => {
+app.put('/api/persons/:id', async (req, res) => {
   const { fullName, dateOfBirth, sexId, employerId, workerTypeId, badgeNumber, employeeNumber, department, position, email, phone, isActive } = req.body;
-  
-  const old = queryOne('SELECT * FROM Person WHERE PersonID = ?', [req.params.id]);
-  
-  run(`
+
+  const old = await queryOneAsync('SELECT * FROM Person WHERE PersonID = ?', [req.params.id]);
+
+  await runAsync(`
     UPDATE Person SET FullName=?, DateOfBirth=?, SexID=?, EmployerID=?, WorkerTypeID=?, BadgeNumber=?, EmployeeNumber=?, Department=?, Position=?, Email=?, Phone=?, IsActive=?, UpdatedAt=CURRENT_TIMESTAMP
     WHERE PersonID=?
   `, [fullName, dateOfBirth, sexId, employerId, workerTypeId, badgeNumber, employeeNumber, department, position, email, phone, isActive ?? 1, req.params.id]);
-  
-  logAudit(null, 'UPDATE', 'Person', req.params.id, `Updated person: ${fullName}`, old, req.body);
+
+  await logAudit(null, 'UPDATE', 'Person', req.params.id, `Updated person: ${fullName}`, old, req.body);
   res.json({ message: 'Person updated' });
 });
 
 // Returns merge recommendation: which of the two patients should be the "keep" record, and why
-function getMergeRecommendation(a, b) {
+async function getMergeRecommendation(a, b) {
   // Count records for each
-  const aTests  = queryOne('SELECT COUNT(*) as n FROM AODTest WHERE PersonID = ?', [a.PersonID])?.n || 0;
-  const bTests  = queryOne('SELECT COUNT(*) as n FROM AODTest WHERE PersonID = ?', [b.PersonID])?.n || 0;
-  const aEvents = queryOne('SELECT COUNT(*) as n FROM PatientEvent WHERE PersonID = ?', [a.PersonID])?.n || 0;
-  const bEvents = queryOne('SELECT COUNT(*) as n FROM PatientEvent WHERE PersonID = ?', [b.PersonID])?.n || 0;
+  const aTests  = (await queryOneAsync('SELECT COUNT(*) as n FROM AODTest WHERE PersonID = ?', [a.PersonID]))?.n || 0;
+  const bTests  = (await queryOneAsync('SELECT COUNT(*) as n FROM AODTest WHERE PersonID = ?', [b.PersonID]))?.n || 0;
+  const aEvents = (await queryOneAsync('SELECT COUNT(*) as n FROM PatientEvent WHERE PersonID = ?', [a.PersonID]))?.n || 0;
+  const bEvents = (await queryOneAsync('SELECT COUNT(*) as n FROM PatientEvent WHERE PersonID = ?', [b.PersonID]))?.n || 0;
 
   const reasons = [];
   // Priority order: DOB > Employer > record count (tests) > record count (events) > IsActive > PersonID (older = keep)
@@ -1536,26 +1553,26 @@ function getMergeRecommendation(a, b) {
   return { keepId: Math.min(a.PersonID, b.PersonID), dropId: Math.max(a.PersonID, b.PersonID), aTests, bTests, aEvents, bEvents, reasons };
 }
 
-app.get('/api/persons/:id/merge-preview', (req, res) => {
+app.get('/api/persons/:id/merge-preview', async (req, res) => {
   const aId = parseInt(req.params.id);
   const bId = parseInt(req.query.withPersonId);
   if (!bId) return res.status(400).json({ error: 'withPersonId required' });
-  const a = queryOne(`SELECT p.*, e.CompanyName as EmployerName FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID WHERE p.PersonID = ?`, [aId]);
-  const b = queryOne(`SELECT p.*, e.CompanyName as EmployerName FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID WHERE p.PersonID = ?`, [bId]);
+  const a = await queryOneAsync(`SELECT p.*, e.CompanyName as EmployerName FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID WHERE p.PersonID = ?`, [aId]);
+  const b = await queryOneAsync(`SELECT p.*, e.CompanyName as EmployerName FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID WHERE p.PersonID = ?`, [bId]);
   if (!a || !b) return res.status(404).json({ error: 'Patient not found' });
-  const rec = getMergeRecommendation(a, b);
+  const rec = await getMergeRecommendation(a, b);
   res.json({ a, b, recommendation: rec });
 });
 
-app.post('/api/persons/:id/merge', (req, res) => {
+app.post('/api/persons/:id/merge', async (req, res) => {
   const keepId = parseInt(req.params.id);
   const { sourcePersonId } = req.body;
   if (!sourcePersonId) return res.status(400).json({ error: 'sourcePersonId required' });
   const dropId = parseInt(sourcePersonId);
   if (keepId === dropId) return res.status(400).json({ error: 'Cannot merge a patient with themselves' });
 
-  const keep = queryOne('SELECT * FROM Person WHERE PersonID = ?', [keepId]);
-  const drop = queryOne('SELECT * FROM Person WHERE PersonID = ?', [dropId]);
+  const keep = await queryOneAsync('SELECT * FROM Person WHERE PersonID = ?', [keepId]);
+  const drop = await queryOneAsync('SELECT * FROM Person WHERE PersonID = ?', [dropId]);
   if (!keep) return res.status(404).json({ error: 'Target patient not found' });
   if (!drop) return res.status(404).json({ error: 'Source patient not found' });
 
@@ -1574,25 +1591,25 @@ app.post('/api/persons/:id/merge', (req, res) => {
 
   if (Object.keys(patch).length > 0) {
     const setClauses = Object.keys(patch).map(k => `${k} = ?`).join(', ');
-    run(`UPDATE Person SET ${setClauses}, UpdatedAt = CURRENT_TIMESTAMP WHERE PersonID = ?`,
+    await runAsync(`UPDATE Person SET ${setClauses}, UpdatedAt = CURRENT_TIMESTAMP WHERE PersonID = ?`,
       [...Object.values(patch), keepId]);
   }
 
   // Move all related records from dropped â†’ kept
-  run('UPDATE AODTest SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]);
-  run('UPDATE PatientEvent SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]);
-  run('UPDATE RandomTestEntry SET MatchedPersonID = ? WHERE MatchedPersonID = ?', [keepId, dropId]);
-  try { run('UPDATE ScheduledTest SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]); } catch (_) {}
-  try { run('UPDATE NonNegativeRecord SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]); } catch (_) {}
-  try { run('UPDATE TrainingRecord SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]); } catch (_) {}
-  try { run('UPDATE AttendanceRecord SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]); } catch (_) {}
+  await runAsync('UPDATE AODTest SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]);
+  await runAsync('UPDATE PatientEvent SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]);
+  await runAsync('UPDATE RandomTestEntry SET MatchedPersonID = ? WHERE MatchedPersonID = ?', [keepId, dropId]);
+  try { await runAsync('UPDATE ScheduledTest SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]); } catch (_) {}
+  try { await runAsync('UPDATE NonNegativeRecord SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]); } catch (_) {}
+  try { await runAsync('UPDATE TrainingRecord SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]); } catch (_) {}
+  try { await runAsync('UPDATE AttendanceRecord SET PersonID = ? WHERE PersonID = ?', [keepId, dropId]); } catch (_) {}
 
-  run('UPDATE Person SET IsActive = 0, UpdatedAt = CURRENT_TIMESTAMP WHERE PersonID = ?', [dropId]);
+  await runAsync('UPDATE Person SET IsActive = 0, UpdatedAt = CURRENT_TIMESTAMP WHERE PersonID = ?', [dropId]);
   const patchDesc = Object.keys(patch).length > 0 ? ` (filled: ${Object.keys(patch).join(', ')})` : '';
-  logAudit(null, 'MERGE', 'Person', keepId, `Merged ${drop.FullName} (#${dropId}) into ${keep.FullName} (#${keepId})${patchDesc}`);
+  await logAudit(null, 'MERGE', 'Person', keepId, `Merged ${drop.FullName} (#${dropId}) into ${keep.FullName} (#${keepId})${patchDesc}`);
   res.json({ message: 'Patients merged successfully', keepId, dropId,
     fieldsFilled: Object.keys(patch),
-    totalTests: queryOne('SELECT COUNT(*) as n FROM AODTest WHERE PersonID = ?', [keepId])?.n || 0 });
+    totalTests: (await queryOneAsync('SELECT COUNT(*) as n FROM AODTest WHERE PersonID = ?', [keepId]))?.n || 0 });
 });
 
 // Shared User SELECT — used by both clinician and user management routes
@@ -1633,17 +1650,17 @@ const userToClinician = (u) => ({
   Username: u.Username,
 });
 
-app.get('/api/clinicians', (req, res) => {
+app.get('/api/clinicians', async (req, res) => {
   const includeInactive = req.query.includeInactive === 'true';
   let sql = USER_SELECT + ' WHERE u.IsClinician = 1';
   if (!includeInactive) sql += ' AND u.IsActive = 1';
   sql += ' ORDER BY u.LastName, u.FirstName, u.FullName';
-  res.json(query(sql).map(userToClinician));
+  res.json((await queryAsync(sql)).map(userToClinician));
 });
 
-app.get('/api/clinicians/export/csv', (req, res) => {
+app.get('/api/clinicians/export/csv', async (req, res) => {
   try {
-    const rows = query(USER_SELECT + " WHERE u.IsClinician = 1 AND u.IsActive = 1 ORDER BY u.LastName, u.FirstName");
+    const rows = await queryAsync(USER_SELECT + " WHERE u.IsClinician = 1 AND u.IsActive = 1 ORDER BY u.LastName, u.FirstName");
     const headers = ['Name','EmployeeNumber','Credentials','Email'];
     const lines = [headers.join(','), ...rows.map(u => {
       const c = userToClinician(u);
@@ -1655,13 +1672,13 @@ app.get('/api/clinicians/export/csv', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.get('/api/clinicians/:id', (req, res) => {
-  const u = queryOne(USER_SELECT + ' WHERE u.UserID = ? AND u.IsClinician = 1', [req.params.id]);
+app.get('/api/clinicians/:id', async (req, res) => {
+  const u = await queryOneAsync(USER_SELECT + ' WHERE u.UserID = ? AND u.IsClinician = 1', [req.params.id]);
   if (!u) return res.status(404).json({ error: 'Clinician not found' });
   res.json(userToClinician(u));
 });
 
-app.post('/api/clinicians', (req, res) => {
+app.post('/api/clinicians', async (req, res) => {
   const { name, firstName, lastName, employeeNumber, credentials, email } = req.body;
   if (!name && !firstName && !lastName) return res.status(400).json({ error: 'Name is required' });
 
@@ -1671,22 +1688,22 @@ app.post('/api/clinicians', (req, res) => {
 
   const baseUser = `${derivedFirst.charAt(0).toLowerCase()}${derivedLast.replace(/\s+/g,'').toLowerCase()}` || 'clinician';
   let username = baseUser; let suffix = 1;
-  while (queryOne('SELECT 1 FROM User WHERE Username = ?', [username])) username = `${baseUser}${suffix++}`;
+  while (await queryOneAsync('SELECT 1 FROM User WHERE Username = ?', [username])) username = `${baseUser}${suffix++}`;
 
-  const userRoleId = queryOne(`SELECT RoleID FROM Role WHERE LOWER(Name) = 'user'`)?.RoleID || 2;
+  const userRoleId = (await queryOneAsync(`SELECT RoleID FROM Role WHERE LOWER(Name) = 'user'`))?.RoleID || 2;
   const dummyHash  = bcrypt.hashSync('changeme1', 10);
-  const result = run(`INSERT INTO User (Username, PasswordHash, FullName, FirstName, LastName, Email,
+  const result = await runAsync(`INSERT INTO User (Username, PasswordHash, FullName, FirstName, LastName, Email,
                        UniqueID, RoleID, IsClinician, Credentials, IsActive)
                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1)`,
     [username, dummyHash, fullName, derivedFirst, derivedLast, email || null,
      employeeNumber || null, userRoleId, credentials || null]);
 
-  logAudit(null, 'CREATE', 'Clinician', result.lastInsertRowid, `Created clinician: ${fullName}`);
+  await logAudit(null, 'CREATE', 'Clinician', result.lastInsertRowid, `Created clinician: ${fullName}`);
   res.json({ id: result.lastInsertRowid, ClinicianID: result.lastInsertRowid, message: 'Clinician created' });
 });
 
-app.put('/api/clinicians/:id', (req, res) => {
-  const existing = queryOne('SELECT * FROM User WHERE UserID = ? AND IsClinician = 1', [req.params.id]);
+app.put('/api/clinicians/:id', async (req, res) => {
+  const existing = await queryOneAsync('SELECT * FROM User WHERE UserID = ? AND IsClinician = 1', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'Clinician not found' });
   const { name, firstName, lastName, employeeNumber, credentials, email, isActive } = req.body;
 
@@ -1694,7 +1711,7 @@ app.put('/api/clinicians/:id', (req, res) => {
   const derivedLast  = lastName  !== undefined ? lastName  : (name ? name.split(/\s+/).slice(1).join(' ') : existing.LastName);
   const fullName     = name || [derivedFirst, derivedLast].filter(Boolean).join(' ') || existing.FullName;
 
-  run(`UPDATE User SET FullName=?, FirstName=?, LastName=?, Email=?, UniqueID=?,
+  await runAsync(`UPDATE User SET FullName=?, FirstName=?, LastName=?, Email=?, UniqueID=?,
        Credentials=?, IsActive=? WHERE UserID=?`,
     [fullName, derivedFirst, derivedLast,
      email     !== undefined ? email     : existing.Email,
@@ -1703,15 +1720,15 @@ app.put('/api/clinicians/:id', (req, res) => {
      isActive  !== undefined ? (isActive ? 1 : 0) : existing.IsActive,
      req.params.id]);
 
-  logAudit(null, 'UPDATE', 'Clinician', req.params.id, `Updated clinician: ${fullName}`);
+  await logAudit(null, 'UPDATE', 'Clinician', req.params.id, `Updated clinician: ${fullName}`);
   res.json({ message: 'Clinician updated' });
 });
 
-app.delete('/api/clinicians/:id', (req, res) => {
-  const existing = queryOne('SELECT * FROM User WHERE UserID = ? AND IsClinician = 1', [req.params.id]);
+app.delete('/api/clinicians/:id', async (req, res) => {
+  const existing = await queryOneAsync('SELECT * FROM User WHERE UserID = ? AND IsClinician = 1', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'Clinician not found' });
-  run('UPDATE User SET IsActive = 0 WHERE UserID = ?', [req.params.id]);
-  logAudit(null, 'ARCHIVE', 'Clinician', req.params.id, `Archived clinician: ${existing.FullName}`);
+  await runAsync('UPDATE User SET IsActive = 0 WHERE UserID = ?', [req.params.id]);
+  await logAudit(null, 'ARCHIVE', 'Clinician', req.params.id, `Archived clinician: ${existing.FullName}`);
   res.json({ message: 'Clinician archived' });
 });
 
@@ -1731,7 +1748,7 @@ const generateDisplayName = (firstName, lastName, fullName) => {
 };
 
 // List all users (with optional filters)
-app.get('/api/users', (req, res) => {
+app.get('/api/users', async (req, res) => {
   const { includeInactive, cliniciansOnly } = req.query;
   let sql = USER_SELECT + ' WHERE 1=1';
   const params = [];
@@ -1744,7 +1761,7 @@ app.get('/api/users', (req, res) => {
   }
   sql += ' ORDER BY u.LastName, u.FirstName, u.FullName';
 
-  const users = query(sql, params);
+  const users = await queryAsync(sql, params);
   res.json(users.map(u => ({
     ...u,
     displayName: u.DisplayName || generateDisplayName(u.FirstName, u.LastName, u.FullName)
@@ -1752,9 +1769,9 @@ app.get('/api/users', (req, res) => {
 });
 
 // Get single user
-app.get('/api/users/:id', (req, res, next) => {
+app.get('/api/users/:id', async (req, res, next) => {
   if (req.params.id === 'roles' || req.params.id === 'me') return next();
-  const user = queryOne(USER_SELECT + ' WHERE u.UserID = ?', [req.params.id]);
+  const user = await queryOneAsync(USER_SELECT + ' WHERE u.UserID = ?', [req.params.id]);
   if (!user) return res.status(404).json({ error: 'User not found' });
   res.json({
     ...user,
@@ -1763,13 +1780,13 @@ app.get('/api/users/:id', (req, res, next) => {
 });
 
 // Get available roles
-app.get('/api/users/roles', (req, res) => {
-  const roles = query('SELECT RoleID, Name, Description, Permissions FROM Role ORDER BY RoleID');
+app.get('/api/users/roles', async (req, res) => {
+  const roles = await queryAsync('SELECT RoleID, Name, Description, Permissions FROM Role ORDER BY RoleID');
   res.json(roles);
 });
 
 // Create new user
-app.post('/api/users', (req, res) => {
+app.post('/api/users', async (req, res) => {
   const { username, password, firstName, lastName, email, uniqueId, roleId, isClinician, credentials, displayName } = req.body;
 
   if (!username || !password || !firstName || !lastName) {
@@ -1777,21 +1794,21 @@ app.post('/api/users', (req, res) => {
   }
 
   // Check username uniqueness
-  const existing = queryOne('SELECT 1 FROM User WHERE Username = ?', [username]);
+  const existing = await queryOneAsync('SELECT 1 FROM User WHERE Username = ?', [username]);
   if (existing) return res.status(409).json({ error: 'Username already exists' });
 
   const fullName = `${firstName} ${lastName}`.trim();
   const autoDisplayName = displayName || generateDisplayName(firstName, lastName, fullName);
   const passwordHash = bcrypt.hashSync(password, 10);
-  const userRoleId = roleId || queryOne("SELECT RoleID FROM Role WHERE LOWER(Name) = 'user'")?.RoleID || 2;
+  const userRoleId = roleId || (await queryOneAsync("SELECT RoleID FROM Role WHERE LOWER(Name) = 'user'"))?.RoleID || 2;
 
   try {
-    const result = run(`INSERT INTO User
+    const result = await runAsync(`INSERT INTO User
       (Username, PasswordHash, FullName, FirstName, LastName, Email, UniqueID, RoleID, IsClinician, Credentials, DisplayName, IsActive)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
       [username, passwordHash, fullName, firstName, lastName, email || null, uniqueId || null, userRoleId, isClinician ? 1 : 0, credentials || null, autoDisplayName]
     );
-    logAudit(null, 'CREATE', 'User', result.lastInsertRowid, `Created user: ${fullName} (${username})`);
+    await logAudit(null, 'CREATE', 'User', result.lastInsertRowid, `Created user: ${fullName} (${username})`);
     res.json({ id: result.lastInsertRowid, message: 'User created' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1799,16 +1816,16 @@ app.post('/api/users', (req, res) => {
 });
 
 // Update user
-app.put('/api/users/:id', (req, res, next) => {
+app.put('/api/users/:id', async (req, res, next) => {
   if (req.params.id === 'me') return next();
-  const existing = queryOne('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
+  const existing = await queryOneAsync('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'User not found' });
 
   const { username, password, firstName, lastName, email, uniqueId, roleId, isClinician, credentials, displayName, isActive } = req.body;
 
   // Check username uniqueness if changing
   if (username && username !== existing.Username) {
-    const taken = queryOne('SELECT 1 FROM User WHERE Username = ? AND UserID != ?', [username, req.params.id]);
+    const taken = await queryOneAsync('SELECT 1 FROM User WHERE Username = ? AND UserID != ?', [username, req.params.id]);
     if (taken) return res.status(409).json({ error: 'Username already exists' });
   }
 
@@ -1821,7 +1838,7 @@ app.put('/api/users/:id', (req, res, next) => {
   if (password) passwordHash = bcrypt.hashSync(password, 10);
 
   try {
-    run(`UPDATE User SET
+    await runAsync(`UPDATE User SET
       Username = COALESCE(?, Username),
       PasswordHash = ?,
       FirstName = ?,
@@ -1837,7 +1854,7 @@ app.put('/api/users/:id', (req, res, next) => {
       WHERE UserID = ?`,
       [username, passwordHash, newFirstName, newLastName, fullName, email, uniqueId, roleId, isClinician !== undefined ? (isClinician ? 1 : 0) : null, credentials, autoDisplayName, isActive !== undefined ? (isActive ? 1 : 0) : null, req.params.id]
     );
-    logAudit(null, 'UPDATE', 'User', req.params.id, `Updated user: ${fullName}`);
+    await logAudit(null, 'UPDATE', 'User', req.params.id, `Updated user: ${fullName}`);
     res.json({ message: 'User updated' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1845,25 +1862,25 @@ app.put('/api/users/:id', (req, res, next) => {
 });
 
 // Delete (deactivate) user
-app.delete('/api/users/:id', (req, res) => {
-  const existing = queryOne('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
+app.delete('/api/users/:id', async (req, res) => {
+  const existing = await queryOneAsync('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'User not found' });
 
   // Prevent deleting the last admin
-  const adminRoleId = queryOne("SELECT RoleID FROM Role WHERE LOWER(Name) = 'admin'")?.RoleID;
+  const adminRoleId = (await queryOneAsync("SELECT RoleID FROM Role WHERE LOWER(Name) = 'admin'"))?.RoleID;
   const isAdmin = existing.RoleID === adminRoleId;
   if (isAdmin) {
-    const adminCount = queryOne('SELECT COUNT(*) as n FROM User WHERE RoleID = ? AND IsActive = 1', [adminRoleId])?.n || 0;
+    const adminCount = (await queryOneAsync('SELECT COUNT(*) as n FROM User WHERE RoleID = ? AND IsActive = 1', [adminRoleId]))?.n || 0;
     if (adminCount <= 1) return res.status(400).json({ error: 'Cannot deactivate the last admin user' });
   }
 
-  run('UPDATE User SET IsActive = 0 WHERE UserID = ?', [req.params.id]);
-  logAudit(null, 'ARCHIVE', 'User', req.params.id, `Deactivated user: ${existing.FullName}`);
+  await runAsync('UPDATE User SET IsActive = 0 WHERE UserID = ?', [req.params.id]);
+  await logAudit(null, 'ARCHIVE', 'User', req.params.id, `Deactivated user: ${existing.FullName}`);
   res.json({ message: 'User deactivated' });
 });
 
 // User self-management: update own profile
-app.put('/api/users/me/profile', (req, res) => {
+app.put('/api/users/me/profile', async (req, res) => {
   const authHeader = req.headers['authorization'];
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Authentication required' });
@@ -1872,7 +1889,7 @@ app.put('/api/users/me/profile', (req, res) => {
   try {
     const payload = jwt.verify(authHeader.slice(7), JWT_SECRET);
     const userId = payload.userId;
-    const existing = queryOne('SELECT * FROM User WHERE UserID = ?', [userId]);
+    const existing = await queryOneAsync('SELECT * FROM User WHERE UserID = ?', [userId]);
     if (!existing) return res.status(404).json({ error: 'User not found' });
 
     const { firstName, lastName, email, displayName, currentPassword, newPassword } = req.body;
@@ -1892,13 +1909,13 @@ app.put('/api/users/me/profile', (req, res) => {
     let passwordHash = existing.PasswordHash;
     if (newPassword) passwordHash = bcrypt.hashSync(newPassword, 10);
 
-    run(`UPDATE User SET
+    await runAsync(`UPDATE User SET
       FirstName = ?, LastName = ?, FullName = ?, Email = COALESCE(?, Email),
       DisplayName = ?, PasswordHash = ? WHERE UserID = ?`,
       [newFirstName, newLastName, fullName, email, autoDisplayName, passwordHash, userId]
     );
 
-    logAudit(userId, 'UPDATE', 'User', userId, 'Updated own profile');
+    await logAudit(userId, 'UPDATE', 'User', userId, 'Updated own profile');
     res.json({ message: 'Profile updated' });
   } catch {
     res.status(401).json({ error: 'Invalid token' });
@@ -1906,7 +1923,7 @@ app.put('/api/users/me/profile', (req, res) => {
 });
 
 // Get own profile
-app.get('/api/users/me', (req, res) => {
+app.get('/api/users/me', async (req, res) => {
   const authHeader = req.headers['authorization'];
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Authentication required' });
@@ -1914,7 +1931,7 @@ app.get('/api/users/me', (req, res) => {
 
   try {
     const payload = jwt.verify(authHeader.slice(7), JWT_SECRET);
-    const user = queryOne(USER_SELECT + ' WHERE u.UserID = ?', [payload.userId]);
+    const user = await queryOneAsync(USER_SELECT + ' WHERE u.UserID = ?', [payload.userId]);
     if (!user) return res.status(404).json({ error: 'User not found' });
 
     res.json({
@@ -1926,14 +1943,14 @@ app.get('/api/users/me', (req, res) => {
   }
 });
 
-app.delete('/api/persons/:id', (req, res) => {
-  const existing = queryOne(`SELECT p.*, e.CompanyName as EmployerName FROM Person p
+app.delete('/api/persons/:id', async (req, res) => {
+  const existing = await queryOneAsync(`SELECT p.*, e.CompanyName as EmployerName FROM Person p
     LEFT JOIN Employer e ON p.EmployerID = e.EmployerID WHERE p.PersonID = ?`, [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'Person not found' });
-  run(`INSERT INTO ArchivedPerson (OriginalID, Reason, Data) VALUES (?, ?, ?)`,
+  await runAsync(`INSERT INTO ArchivedPerson (OriginalID, Reason, Data) VALUES (?, ?, ?)`,
     [existing.PersonID, 'Manual delete', JSON.stringify(existing)]);
-  run('UPDATE Person SET IsActive = 0 WHERE PersonID = ?', [req.params.id]);
-  logAudit(null, 'ARCHIVE', 'Person', req.params.id, `Archived person: ${existing.FullName}`);
+  await runAsync('UPDATE Person SET IsActive = 0 WHERE PersonID = ?', [req.params.id]);
+  await logAudit(null, 'ARCHIVE', 'Person', req.params.id, `Archived person: ${existing.FullName}`);
   res.json({ message: 'Person archived' });
 });
 
@@ -1941,7 +1958,7 @@ app.delete('/api/persons/:id', (req, res) => {
 // AOD TEST ROUTES
 // ============================================
 
-app.get('/api/persons/check-duplicate', (req, res) => {
+app.get('/api/persons/check-duplicate', async (req, res) => {
   const { fullName, dob, employerId, excludeId } = req.query;
   if (!fullName || !fullName.trim()) return res.json({ exactMatch: null, partialMatches: [] });
 
@@ -1952,7 +1969,7 @@ app.get('/api/persons/check-duplicate', (req, res) => {
              WHERE p.IsActive = 1`;
   const params = [];
   if (excludeId) { sql += ' AND p.PersonID != ?'; params.push(excludeId); }
-  const persons = query(sql, params);
+  const persons = await queryAsync(sql, params);
 
   const exactMatch = persons.find(p =>
     p.FullName?.trim().toLowerCase() === fullName.trim().toLowerCase()
@@ -1971,8 +1988,8 @@ app.get('/api/persons/check-duplicate', (req, res) => {
   res.json({ exactMatch, partialMatches });
 });
 
-app.get('/api/persons/:id', (req, res) => {
-  const person = queryOne(`
+app.get('/api/persons/:id', async (req, res) => {
+  const person = await queryOneAsync(`
     SELECT p.*, e.CompanyName as EmployerName, wt.Name as WorkerTypeName, s.Name as SexName,
            (SELECT COUNT(*) FROM AODTest WHERE PersonID = p.PersonID) as TestCount,
            (SELECT COUNT(*) FROM PatientEvent WHERE PersonID = p.PersonID) as ClinicVisitCount,
@@ -1990,15 +2007,15 @@ app.get('/api/persons/:id', (req, res) => {
 });
 
 // â”€â”€ Person linked history (all records by Name+DOB) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-app.get('/api/persons/:id/history', (req, res) => {
+app.get('/api/persons/:id/history', async (req, res) => {
   try {
-    const person = queryOne('SELECT FullName, DateOfBirth FROM Person WHERE PersonID = ?', [req.params.id]);
+    const person = await queryOneAsync('SELECT FullName, DateOfBirth FROM Person WHERE PersonID = ?', [req.params.id]);
     if (!person) return res.status(404).json({ error: 'Person not found' });
 
     // Find all Person records sharing the same FullName AND DOB (linked cases)
     let linkedIds = [parseInt(req.params.id)];
     if (person.FullName && person.DateOfBirth) {
-      const linked = query(
+      const linked = await queryAsync(
         'SELECT PersonID FROM Person WHERE LOWER(FullName) = LOWER(?) AND DateOfBirth = ? AND PersonID != ?',
         [person.FullName, person.DateOfBirth, req.params.id]
       );
@@ -2007,7 +2024,7 @@ app.get('/api/persons/:id/history', (req, res) => {
 
     const placeholders = linkedIds.map(() => '?').join(',');
 
-    const tests = query(`
+    const tests = await queryAsync(`
       SELECT t.TestID, t.TestNumber, t.TestDate, t.TestTime, t.OverallAODResult, t.TestStatus,
              tt.Name as TestTypeName, p.FullName as PersonName, e.CompanyName as EmployerName
       FROM AODTest t
@@ -2018,7 +2035,7 @@ app.get('/api/persons/:id/history', (req, res) => {
       ORDER BY t.TestDate DESC, t.TestTime DESC
     `, linkedIds);
 
-    const patientEvents = query(`
+    const patientEvents = await queryAsync(`
       SELECT pe.EventID, pe.EventDate, pe.InjuryType as PresentingComplaint, pe.Disposition,
              pe.PatientName, pe.Classification, pe.WrNwr
       FROM PatientEvent pe
@@ -2026,7 +2043,7 @@ app.get('/api/persons/:id/history', (req, res) => {
       ORDER BY pe.EventDate DESC
     `, linkedIds);
 
-    const dnaRecords = query(`
+    const dnaRecords = await queryAsync(`
       SELECT a.AttendanceID, a.ScheduledDate, a.Reason, a.ReasonCategory,
              p.FullName as PersonName
       FROM AttendanceRecord a
@@ -2048,13 +2065,13 @@ app.get('/api/persons/:id/history', (req, res) => {
 // Configure MEDICATIONS_API_URL and MEDICATIONS_API_KEY to proxy to another tool.
 app.get('/api/persons/:id/medications', async (req, res) => {
   try {
-    const person = queryOne('SELECT PersonID, FullName, DateOfBirth, BadgeNumber, EmployeeNumber FROM Person WHERE PersonID = ?', [req.params.id]);
+    const person = await queryOneAsync('SELECT PersonID, FullName, DateOfBirth, BadgeNumber, EmployeeNumber FROM Person WHERE PersonID = ?', [req.params.id]);
     if (!person) return res.status(404).json({ error: 'Person not found' });
 
-    const getCfg = (key) => (queryOne('SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = ?', [key])?.ConfigValue) || process.env[key] || '';
-    const apiUrl = getCfg('MEDICATIONS_API_URL');
-    const apiKey = getCfg('MEDICATIONS_API_KEY');
-    const enabled = (getCfg('MEDICATIONS_API_ENABLED') || 'false').toLowerCase() === 'true';
+    const getCfg = async (key) => ((await queryOneAsync('SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = ?', [key]))?.ConfigValue) || process.env[key] || '';
+    const apiUrl = await getCfg('MEDICATIONS_API_URL');
+    const apiKey = await getCfg('MEDICATIONS_API_KEY');
+    const enabled = (await getCfg('MEDICATIONS_API_ENABLED') || 'false').toLowerCase() === 'true';
 
     if (!enabled || !apiUrl) {
       return res.json({ source: null, medications: [] });
@@ -2103,9 +2120,9 @@ function computeOverallAODResult(finalDrugOutcome, finalBACOutcome) {
   return 'Review Required';
 }
 
-app.get('/api/tests', (req, res) => {
+app.get('/api/tests', async (req, res) => {
   const { dateFrom, dateTo, testTypeId, personId, isPending, isNonNegative, limit, search } = req.query;
-  
+
   let sql = `
     SELECT t.*, p.FullName as PersonName, p.BadgeNumber, p.EmployeeNumber,
            e.CompanyName as EmployerName, wt.Name as WorkerTypeName,
@@ -2120,7 +2137,7 @@ app.get('/api/tests', (req, res) => {
     WHERE 1=1
   `;
   const params = [];
-  
+
   if (dateFrom) { sql += ' AND t.TestDate >= ?'; params.push(dateFrom); }
   if (dateTo) { sql += ' AND t.TestDate <= ?'; params.push(dateTo); }
   if (testTypeId) { sql += ' AND t.TestTypeID = ?'; params.push(testTypeId); }
@@ -2128,11 +2145,11 @@ app.get('/api/tests', (req, res) => {
   if (isPending === 'true') { sql += ' AND t.IsPending = 1'; }
   if (isNonNegative === 'true') { sql += ' AND t.IsNonNegative = 1'; }
   if (search) { sql += ' AND (t.TestNumber LIKE ? OR p.FullName LIKE ? OR p.BadgeNumber LIKE ?)'; const s = `%${search}%`; params.push(s, s, s); }
-  
+
   sql += ' ORDER BY t.TestDate DESC, t.TestTime DESC';
   if (limit) { sql += ` LIMIT ${parseInt(limit)}`; }
-  
-  res.json(query(sql, params));
+
+  res.json(await queryAsync(sql, params));
 });
 
 // Check for duplicate test (same person, same date) â€” must be before /:id
@@ -2140,9 +2157,9 @@ app.get('/api/tests', (req, res) => {
 // - All duplicates allow override with warning
 // - Strict matching: same date + same person (or donor name match)
 // - Different statuses show different warning levels (green for closed, amber/red for active)
-app.get('/api/tests/check-duplicate', (req, res) => {
+app.get('/api/tests/check-duplicate', async (req, res) => {
   const { personId, donorName, employerId, testDate } = req.query;
-  
+
   // Date is required for duplicate checking
   if (!testDate) return res.json({ hasDuplicate: false });
 
@@ -2150,7 +2167,7 @@ app.get('/api/tests/check-duplicate', (req, res) => {
 
   // Find existing tests for this person on this specific date only
   if (personId) {
-    existing = queryOne(`
+    existing = await queryOneAsync(`
       SELECT t.TestID, t.TestNumber, t.TestDate, t.TestStatus, t.TestTypeID,
              p.FullName, p.EmployerID, e.CompanyName as EmployerName,
              tt.Name as TestTypeName
@@ -2165,7 +2182,7 @@ app.get('/api/tests/check-duplicate', (req, res) => {
 
   // If no match by personId, try matching by donor name on the same date
   if (!existing && donorName) {
-    existing = queryOne(
+    existing = await queryOneAsync(
       `SELECT t.TestID, t.TestNumber, t.TestDate, t.TestStatus, t.TestTypeID,
               p.FullName, p.EmployerID, e.CompanyName as EmployerName,
               tt.Name as TestTypeName
@@ -2187,13 +2204,13 @@ app.get('/api/tests/check-duplicate', (req, res) => {
   // Status-based styling for warnings
   const ACTIVE_STATUSES = ['Pending Lab', 'Action Required', 'Review Required', 'Scheduled', 'Pending'];
   const CLOSED_STATUSES = ['Closed'];
-  
+
   const testStatus = existing.TestStatus || 'Closed';
-  
+
   // Determine warning styling based on status
   const isClosed = CLOSED_STATUSES.includes(testStatus);
   const isActive = ACTIVE_STATUSES.includes(testStatus);
-  
+
   // Build appropriate warning message based on status
   let warningMessage;
   if (isClosed) {
@@ -2203,10 +2220,10 @@ app.get('/api/tests/check-duplicate', (req, res) => {
   } else {
     warningMessage = `A test (${existing.TestNumber}) with status "${testStatus}" already exists for this person on ${testDate}.`;
   }
-  
+
   // Always allow override - user can choose to merge or create anyway
-  res.json({ 
-    hasDuplicate: true, 
+  res.json({
+    hasDuplicate: true,
     existingTest: existing,
     allowOverride: true, // Always allow creating new test with warning
     warningMessage: warningMessage,
@@ -2216,8 +2233,8 @@ app.get('/api/tests/check-duplicate', (req, res) => {
   });
 });
 
-app.get('/api/tests/:id', (req, res) => {
-  const test = queryOne(`
+app.get('/api/tests/:id', async (req, res) => {
+  const test = await queryOneAsync(`
     SELECT t.*, p.FullName as PersonName, p.DateOfBirth, p.BadgeNumber, p.EmployeeNumber,
            e.CompanyName as EmployerName, e.EmployerID, wt.Name as WorkerTypeName, p.WorkerTypeID,
            tt.Name as TestTypeName, tt.Code as TestTypeCode,
@@ -2231,18 +2248,18 @@ app.get('/api/tests/:id', (req, res) => {
     LEFT JOIN Clinician c ON t.ClinicianID = c.ClinicianID
     WHERE t.TestID = ?
   `, [req.params.id]);
-  
+
   if (!test) return res.status(404).json({ error: 'Test not found' });
   res.json(test);
 });
 
 
-app.post('/api/tests', (req, res) => {
+app.post('/api/tests', async (req, res) => {
   logger.debug('POST /api/tests', { bodyKeys: Object.keys(req.body || {}) });
   try {
   // If a testNumber was pre-assigned at scheduling time, honour it; otherwise generate a new one
-  const testNumber = req.body.testNumber || generateTestNumber();
-  const { 
+  const testNumber = req.body.testNumber || await generateTestNumber();
+  const {
     testDate, testTime, personId, donorName, donorDOB, donorEmployer, donorBadge,
     testTypeId, clinicianId,
     oralUndertaken, oralResult, oralDeviceId, oralSubstances, oralControlLines,
@@ -2253,42 +2270,42 @@ app.post('/api/tests', (req, res) => {
     declaredMedications, idSighted, idType, idNumber, notes,
     skipAutoMerge
   } = req.body;
-  
+
   // Get or create person record
   let actualPersonId = personId;
   if (!actualPersonId && donorName) {
     // Create new person record for this donor
-    const result = run(`
+    const result = await runAsync(`
       INSERT INTO Person (FullName, DateOfBirth, EmployerID, BadgeNumber, IsActive)
       VALUES (?, ?, ?, ?, 1)
     `, [donorName, donorDOB ?? null, donorEmployer ? parseInt(donorEmployer) : null, donorBadge ?? null]);
     actualPersonId = result.lastInsertRowid;
-    logAudit(null, 'CREATE', 'Person', actualPersonId, `Created donor: ${donorName}`);
+    await logAudit(null, 'CREATE', 'Person', actualPersonId, `Created donor: ${donorName}`);
   }
-  
+
   if (!actualPersonId) {
     return res.status(400).json({ error: 'Donor information required' });
   }
-  
+
   // ============================================
   // WORKFLOW LOGIC
   // ============================================
-  
+
   // BAC: Final overrides Initial. Only Final > 0 = Positive
   const effectiveBAC = (bacFinalValue !== null && bacFinalValue !== undefined && bacFinalValue !== '')
     ? parseFloat(bacFinalValue)
     : (bacInitialValue !== null && bacInitialValue !== undefined && bacInitialValue !== '' ? parseFloat(bacInitialValue) : 0);
-  
+
   let finalBACOutcome = null;
   let finalDrugOutcome = null;
   let isPending = 0;
   let isNonNegative = 0;
   let testStatus = 'Closed'; // Default: case closed
-  
+
   // ALCOHOL WORKFLOW
   // Initial = 0 â†’ Negative â†’ Closed
   // Initial > 0 â†’ requires Final
-  // Final = 0 â†’ Negative (override) â†’ Closed  
+  // Final = 0 â†’ Negative (override) â†’ Closed
   // Final > 0 â†’ Positive â†’ Case requires action
   if (bacUndertaken) {
     if (effectiveBAC > 0) {
@@ -2300,19 +2317,19 @@ app.post('/api/tests', (req, res) => {
       // Closed - no action needed
     }
   }
-  
+
   // DRUG WORKFLOW
   // Negative â†’ Closed (no further action)
   // Non-Negative â†’ RFT = Yes â†’ Pending Confirmation (requires lab)
   // Lab Negative â†’ Final Negative â†’ Closed
   // Lab Confirmed â†’ Review against declared medications
   let rft = 0;
-  
+
   if (oralUndertaken || urineUndertaken) {
-    const drugScreeningResult = oralResult === 'Non-Negative' || urineResult === 'Non-Negative' 
-      ? 'Non-Negative' 
+    const drugScreeningResult = oralResult === 'Non-Negative' || urineResult === 'Non-Negative'
+      ? 'Non-Negative'
       : (oralResult === 'Negative' || urineResult === 'Negative' ? 'Negative' : null);
-    
+
     // Refused / Invalid take priority over the screening result
     const specialResult = oralResult === 'Refused' || urineResult === 'Refused'
       ? 'Refused'
@@ -2332,11 +2349,11 @@ app.post('/api/tests', (req, res) => {
       // Closed - no action needed (unless BAC positive)
     }
   }
-  
+
   // If both BAC positive AND drug pending, prioritize pending status
   if (isPending) testStatus = 'Pending Lab';
-  
-  const result = run(`
+
+  const result = await runAsync(`
     INSERT INTO AODTest (
       TestNumber, TestDate, TestTime, PersonID, TestTypeID, ClinicianID,
       OralUndertaken, OralResult, OralDeviceID, OralSubstances, OralControlLines,
@@ -2362,9 +2379,9 @@ app.post('/api/tests', (req, res) => {
     finalBACOutcome ?? null, finalDrugOutcome ?? null, computeOverallAODResult(finalDrugOutcome, finalBACOutcome), testStatus, isPending, isNonNegative,
     notes ?? null, null
   ]);
-  
+
   const testId = result.lastInsertRowid;
-  
+
   // Create non-negative record if applicable
   if (isNonNegative) {
     const substances = [];
@@ -2377,25 +2394,25 @@ app.post('/api/tests', (req, res) => {
       const urine = Array.isArray(urineSubstances) ? urineSubstances.join(', ') : urineSubstances;
       substances.push(`Urine Non-Negative${urine ? ': ' + urine : ''}`);
     }
-    
-    run(`
+
+    await runAsync(`
       INSERT INTO NonNegativeRecord (TestID, DetectedSubstances, TypeOfTest, Status)
       VALUES (?, ?, ?, 'Open')
-    `, [testId, substances.join(', '), 
+    `, [testId, substances.join(', '),
       effectiveBAC > 0 ? 'BAC' : (oralResult === 'Non-Negative' ? 'Oral' : 'Urine')]);
   }
-  
+
   // Create pending record if sample sent to lab
   if (isPending) {
-    run(`INSERT INTO PendingResult (TestID, LabReference, Status) VALUES (?, ?, 'Awaiting')`, [testId, labReference]);
+    await runAsync(`INSERT INTO PendingResult (TestID, LabReference, Status) VALUES (?, ?, 'Awaiting')`, [testId, labReference]);
   }
-  
+
   // Create positive BAC record (BAC > 0)
   if (effectiveBAC > 0) {
-    run(`INSERT INTO PositiveBACRecord (TestID, MeasuredBAC, FinalBACOutcome, Status) VALUES (?, ?, ?, 'Open')`, [testId, effectiveBAC, finalBACOutcome]);
+    await runAsync(`INSERT INTO PositiveBACRecord (TestID, MeasuredBAC, FinalBACOutcome, Status) VALUES (?, ?, ?, 'Open')`, [testId, effectiveBAC, finalBACOutcome]);
   }
-  
-  logAudit(null, 'CREATE', 'AODTest', testId, `Created test: ${testNumber}`);
+
+  await logAudit(null, 'CREATE', 'AODTest', testId, `Created test: ${testNumber}`);
 
   // â”€â”€ Auto-resolve matching scheduled/random-list entries â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   // When a test is recorded, automatically mark any pending ScheduledTest or
@@ -2407,22 +2424,22 @@ app.post('/api/tests', (req, res) => {
   try {
     if (skipAutoMerge) throw new Error('__skip__');
     // 1. Resolve ScheduledTest rows
-    const pendingScheduled = query(`
+    const pendingScheduled = await queryAsync(`
       SELECT ScheduleID FROM ScheduledTest
       WHERE PersonID = ? AND ScheduledDate = ? AND Status IN ('Scheduled','Pending')
     `, [actualPersonId, testDate ?? null]);
 
     for (const row of pendingScheduled) {
-      run(`UPDATE ScheduledTest SET Status = 'Completed', Notes = COALESCE(Notes || ' | ', '') || ?
+      await runAsync(`UPDATE ScheduledTest SET Status = 'Completed', Notes = COALESCE(Notes || ' | ', '') || ?
            WHERE ScheduleID = ?`,
         [`Auto-completed by test ${testNumber}`, row.ScheduleID]);
       mergedScheduled.push(row.ScheduleID);
-      logAudit(null, 'UPDATE', 'ScheduledTest', row.ScheduleID,
+      await logAudit(null, 'UPDATE', 'ScheduledTest', row.ScheduleID,
         `Auto-completed by test ${testNumber} (testId ${testId})`);
     }
 
     // 2. Resolve RandomTestEntry rows (matched by PersonID or by name on list date)
-    const pendingImported = query(`
+    const pendingImported = await queryAsync(`
       SELECT e.EntryID FROM RandomTestEntry e
       JOIN RandomTestList l ON e.ListID = l.ListID
       WHERE e.Status IN ('Pending','Scheduled')
@@ -2434,11 +2451,11 @@ app.post('/api/tests', (req, res) => {
     `, [testDate ?? null, actualPersonId, req.body.donorName ?? '']);
 
     for (const row of pendingImported) {
-      run(`UPDATE RandomTestEntry SET Status = 'Tested', TestID = ?, StatusUpdatedAt = CURRENT_TIMESTAMP
+      await runAsync(`UPDATE RandomTestEntry SET Status = 'Tested', TestID = ?, StatusUpdatedAt = CURRENT_TIMESTAMP
            WHERE EntryID = ?`,
         [testId, row.EntryID]);
       mergedImported.push(row.EntryID);
-      logAudit(null, 'UPDATE', 'RandomTestEntry', row.EntryID,
+      await logAudit(null, 'UPDATE', 'RandomTestEntry', row.EntryID,
         `Auto-marked Tested by test ${testNumber} (testId ${testId})`);
     }
   } catch (mergeErr) {
@@ -2467,10 +2484,10 @@ app.post('/api/tests', (req, res) => {
   }
 });
 
-app.put('/api/tests/:id', (req, res) => {
-  const old = queryOne('SELECT * FROM AODTest WHERE TestID = ?', [req.params.id]);
+app.put('/api/tests/:id', async (req, res) => {
+  const old = await queryOneAsync('SELECT * FROM AODTest WHERE TestID = ?', [req.params.id]);
   if (!old) return res.status(404).json({ error: 'Test not found' });
-  
+
   // Merge incoming fields with existing record so partial updates don't null out columns
   const merged = { ...old, ...req.body };
   const {
@@ -2486,18 +2503,18 @@ app.put('/api/tests/:id', (req, res) => {
     overrideBACResult = old.OverrideBACResult, overrideBACReason = old.OverrideBACReason, overrideDrugResult = old.OverrideDrugResult, overrideDrugReason = old.OverrideDrugReason,
     notes = old.Notes
   } = req.body;
-  
+
   // Recalculate outcomes using workflow rules
   const parsedFinal = (bacFinalValue !== null && bacFinalValue !== undefined && bacFinalValue !== '') ? parseFloat(bacFinalValue) : null;
   const parsedInitial = (bacInitialValue !== null && bacInitialValue !== undefined && bacInitialValue !== '') ? parseFloat(bacInitialValue) : 0;
   const effectiveBAC = parsedFinal !== null ? parsedFinal : parsedInitial;
-  
+
   let finalBACOutcome = null;
   let finalDrugOutcome = overrideDrugResult;
   let isPending = 0;
   let isNonNegative = 0;
   let testStatus = 'Closed';
-  
+
   // Alcohol: Final overrides Initial. Any BAC > 0.000% = Positive
   if (bacUndertaken) {
     if (!overrideBACResult) {
@@ -2505,18 +2522,18 @@ app.put('/api/tests/:id', (req, res) => {
     } else {
       finalBACOutcome = overrideBACResult;
     }
- 
+
     if (finalBACOutcome === 'Positive') {
       isNonNegative = 1;
       testStatus = 'Action Required';
     }
   }
- 
+
   // Drugs: Non-Negative screening => RFT + Pending lab until confirmatory result
   const screeningNonNegative = oralResult === 'Non-Negative' || urineResult === 'Non-Negative';
   const screeningNegative = oralResult === 'Negative' || urineResult === 'Negative';
   const rft = typeof rftInput === 'boolean' ? (rftInput ? 1 : 0) : (rftInput ? parseInt(rftInput) : (screeningNonNegative ? 1 : 0));
- 
+
   if (!finalDrugOutcome) {
     if (confirmatoryResult) {
       if (confirmatoryResult === 'Negative') {
@@ -2538,24 +2555,24 @@ app.put('/api/tests/:id', (req, res) => {
       finalDrugOutcome = 'Negative';
     }
   }
- 
+
   if (screeningNonNegative) isNonNegative = 1;
- 
+
   if (finalDrugOutcome === 'Pending Confirmation') {
     isPending = 1;
     testStatus = 'Pending Lab';
   }
- 
+
   if (finalDrugOutcome === 'Confirmed - Inconsistent') {
     testStatus = 'Action Required';
   } else if (finalDrugOutcome === 'Confirmed - Pending HSE Management Review') {
     testStatus = 'Review Required';
   }
- 
+
   // If both BAC positive AND drug pending, keep Pending Lab as primary state
   if (isPending) testStatus = 'Pending Lab';
-  
-  run(`
+
+  await runAsync(`
     UPDATE AODTest SET
       TestDate=?, TestTime=?, TestTypeID=?, ClinicianID=?,
       OralUndertaken=?, OralResult=?, OralDeviceID=?,
@@ -2587,23 +2604,23 @@ app.put('/api/tests/:id', (req, res) => {
     finalBACOutcome, finalDrugOutcome, computeOverallAODResult(finalDrugOutcome, finalBACOutcome), testStatus, isPending, isNonNegative,
     notes, null, req.params.id
   ]);
-  
+
   // Update pending result if confirmatory result received
   if (confirmatoryResult && old.IsPending) {
-    run(`UPDATE PendingResult SET Status='Resolved', ResolvedAt=CURRENT_TIMESTAMP, ResolvedBy=? WHERE TestID=?`, [null, req.params.id]);
+    await runAsync(`UPDATE PendingResult SET Status='Resolved', ResolvedAt=CURRENT_TIMESTAMP, ResolvedBy=? WHERE TestID=?`, [null, req.params.id]);
   }
-  
-  logAudit(null, 'UPDATE', 'AODTest', req.params.id, `Updated test: ${old.TestNumber}`, old, req.body);
+
+  await logAudit(null, 'UPDATE', 'AODTest', req.params.id, `Updated test: ${old.TestNumber}`, old, req.body);
   res.json({ message: 'Test updated' });
 });
 
-app.delete('/api/tests/:id', (req, res) => {
-  const test = queryOne('SELECT * FROM AODTest WHERE TestID = ?', [req.params.id]);
+app.delete('/api/tests/:id', async (req, res) => {
+  const test = await queryOneAsync('SELECT * FROM AODTest WHERE TestID = ?', [req.params.id]);
   if (!test) return res.status(404).json({ error: 'Test not found' });
-  run('DELETE FROM NonNegativeRecord WHERE TestID = ?', [req.params.id]);
-  run('DELETE FROM PendingResult WHERE TestID = ?', [req.params.id]);
-  run('DELETE FROM AODTest WHERE TestID = ?', [req.params.id]);
-  logAudit(null, 'DELETE', 'AODTest', req.params.id, `Deleted test: ${test.TestNumber}`);
+  await runAsync('DELETE FROM NonNegativeRecord WHERE TestID = ?', [req.params.id]);
+  await runAsync('DELETE FROM PendingResult WHERE TestID = ?', [req.params.id]);
+  await runAsync('DELETE FROM AODTest WHERE TestID = ?', [req.params.id]);
+  await logAudit(null, 'DELETE', 'AODTest', req.params.id, `Deleted test: ${test.TestNumber}`);
   res.json({ message: 'Test deleted' });
 });
 
@@ -2611,8 +2628,8 @@ app.delete('/api/tests/:id', (req, res) => {
 // PENDING RESULTS ROUTES
 // ============================================
 
-app.get('/api/pending', (req, res) => {
-  const pending = query(`
+app.get('/api/pending', async (req, res) => {
+  const pending = await queryAsync(`
     SELECT pr.*, t.TestNumber, t.TestDate, t.OralResult, t.UrineResult,
            p.FullName as PersonName, e.CompanyName as EmployerName
     FROM PendingResult pr
@@ -2626,21 +2643,21 @@ app.get('/api/pending', (req, res) => {
 });
 
 // Record lab result - resolves pending case
-app.post('/api/pending/:id/lab-result', (req, res) => {
+app.post('/api/pending/:id/lab-result', async (req, res) => {
   const { confirmatoryResult, confirmatoryResultDate, detectedSubstances, declaredMedications, medicationReviewStatus, notes } = req.body;
   // confirmatoryResult: 'Negative', 'Substance Confirmed', 'Cancelled'
   // medicationReviewStatus: 'Consistent', 'Inconsistent', 'N/A', 'Pending Review'
-  
-  const pending = queryOne('SELECT * FROM PendingResult WHERE PendingID = ?', [req.params.id]);
+
+  const pending = await queryOneAsync('SELECT * FROM PendingResult WHERE PendingID = ?', [req.params.id]);
   if (!pending) return res.status(404).json({ error: 'Pending record not found' });
-  
-  const test = queryOne('SELECT * FROM AODTest WHERE TestID = ?', [pending.TestID]);
+
+  const test = await queryOneAsync('SELECT * FROM AODTest WHERE TestID = ?', [pending.TestID]);
   if (!test) return res.status(404).json({ error: 'Test not found' });
-  
+
   // Determine final drug outcome based on confirmatory result
   let finalDrugOutcome;
   let newStatus;
-  
+
   if (confirmatoryResult === 'Negative') {
     // Lab cleared - screening was false positive
     finalDrugOutcome = 'Confirmed Negative';
@@ -2664,46 +2681,46 @@ app.post('/api/pending/:id/lab-result', (req, res) => {
     finalDrugOutcome = 'Pending';
     newStatus = 'Pending Lab';
   }
-  
+
   // Update test record
-  run(`
-    UPDATE AODTest SET 
+  await runAsync(`
+    UPDATE AODTest SET
       ConfirmatoryResult = ?, ConfirmatoryResultDate = ?, DetectedSubstances = ?,
       DeclaredMedications = ?, MedicationReviewStatus = ?, MedicationReviewNotes = ?,
       FinalDrugOutcome = ?, TestStatus = ?, IsPending = 0
     WHERE TestID = ?
-  `, [confirmatoryResult, confirmatoryResultDate || siteToday(), 
+  `, [confirmatoryResult, confirmatoryResultDate || siteToday(),
       detectedSubstances, declaredMedications, medicationReviewStatus, notes,
       finalDrugOutcome, newStatus, pending.TestID]);
-  
+
   // Update pending record
-  run(`
-    UPDATE PendingResult SET 
+  await runAsync(`
+    UPDATE PendingResult SET
       Status = 'Resolved', LabResult = ?, ResolvedAt = CURRENT_TIMESTAMP
     WHERE PendingID = ?
   `, [confirmatoryResult, req.params.id]);
-  
+
   // Update non-negative record status - auto-progress workflow
   // Open -> In Review when lab result entered
   // In Review -> Closed when medication review complete or lab negative
   if (confirmatoryResult === 'Substance Confirmed') {
     // If medication review is consistent, auto-close; otherwise move to In Review
     if (medicationReviewStatus === 'Consistent') {
-      run(`UPDATE NonNegativeRecord SET Status = 'Closed', ClosedDate = CURRENT_TIMESTAMP WHERE TestID = ?`, [pending.TestID]);
+      await runAsync(`UPDATE NonNegativeRecord SET Status = 'Closed', ClosedDate = CURRENT_TIMESTAMP WHERE TestID = ?`, [pending.TestID]);
     } else {
-      run(`UPDATE NonNegativeRecord SET Status = 'In Review' WHERE TestID = ?`, [pending.TestID]);
+      await runAsync(`UPDATE NonNegativeRecord SET Status = 'In Review' WHERE TestID = ?`, [pending.TestID]);
     }
   } else if (confirmatoryResult === 'Negative') {
     // Lab cleared the screening - case can be closed
-    run(`UPDATE NonNegativeRecord SET Status = 'Closed', ClosedDate = CURRENT_TIMESTAMP WHERE TestID = ?`, [pending.TestID]);
+    await runAsync(`UPDATE NonNegativeRecord SET Status = 'Closed', ClosedDate = CURRENT_TIMESTAMP WHERE TestID = ?`, [pending.TestID]);
   } else if (confirmatoryResult?.startsWith('Lab Unable to Test')) {
     // Lab couldn't test - needs manual review
-    run(`UPDATE NonNegativeRecord SET Status = 'In Review' WHERE TestID = ?`, [pending.TestID]);
+    await runAsync(`UPDATE NonNegativeRecord SET Status = 'In Review' WHERE TestID = ?`, [pending.TestID]);
   }
-  
-  logAudit(null, 'UPDATE', 'AODTest', pending.TestID, `Confirmatory result: ${confirmatoryResult}, Review: ${medicationReviewStatus || 'N/A'}`);
-  res.json({ 
-    message: 'Confirmatory result recorded', 
+
+  await logAudit(null, 'UPDATE', 'AODTest', pending.TestID, `Confirmatory result: ${confirmatoryResult}, Review: ${medicationReviewStatus || 'N/A'}`);
+  res.json({
+    message: 'Confirmatory result recorded',
     finalDrugOutcome,
     testStatus: newStatus,
     medicationReviewStatus
@@ -2711,11 +2728,11 @@ app.post('/api/pending/:id/lab-result', (req, res) => {
 });
 
 // Direct lab result entry by TestID (from TestDetail page)
-app.post('/api/tests/:id/lab-result', (req, res) => {
+app.post('/api/tests/:id/lab-result', async (req, res) => {
   const { confirmatoryResult, confirmatoryResultDate, detectedSubstances, declaredMedications,
           medicationReviewStatus, medicationReviewNotes, labDrugDetails, creatinine, labComments } = req.body;
 
-  const test = queryOne('SELECT * FROM AODTest WHERE TestID = ?', [req.params.id]);
+  const test = await queryOneAsync('SELECT * FROM AODTest WHERE TestID = ?', [req.params.id]);
   if (!test) return res.status(404).json({ error: 'Test not found' });
 
   let finalDrugOutcome, newStatus;
@@ -2739,7 +2756,7 @@ app.post('/api/tests/:id/lab-result', (req, res) => {
     finalDrugOutcome = 'Pending'; newStatus = 'Pending Lab';
   }
 
-  run(`UPDATE AODTest SET
+  await runAsync(`UPDATE AODTest SET
     ConfirmatoryResult=?, ConfirmatoryResultDate=?, DetectedSubstances=?,
     DeclaredMedications=?, MedicationReviewStatus=?, MedicationReviewNotes=?,
     LabDrugDetails=?, Creatinine=?, LabComments=?,
@@ -2750,24 +2767,24 @@ app.post('/api/tests/:id/lab-result', (req, res) => {
      labDrugDetails, creatinine, labComments,
      finalDrugOutcome, computeOverallAODResult(finalDrugOutcome, test.FinalBACOutcome), newStatus, req.params.id]);
 
-  run(`UPDATE PendingResult SET Status='Resolved', LabResult=?, ResolvedAt=CURRENT_TIMESTAMP
+  await runAsync(`UPDATE PendingResult SET Status='Resolved', LabResult=?, ResolvedAt=CURRENT_TIMESTAMP
        WHERE TestID=? AND Status != 'Resolved'`,
     [confirmatoryResult, req.params.id]);
 
   // Auto-progress non-negative status based on lab result
   if (confirmatoryResult === 'Substance Confirmed') {
     if (medicationReviewStatus === 'Consistent') {
-      run(`UPDATE NonNegativeRecord SET Status='Closed', ClosedDate=CURRENT_TIMESTAMP WHERE TestID=?`, [req.params.id]);
+      await runAsync(`UPDATE NonNegativeRecord SET Status='Closed', ClosedDate=CURRENT_TIMESTAMP WHERE TestID=?`, [req.params.id]);
     } else {
-      run(`UPDATE NonNegativeRecord SET Status='In Review' WHERE TestID=?`, [req.params.id]);
+      await runAsync(`UPDATE NonNegativeRecord SET Status='In Review' WHERE TestID=?`, [req.params.id]);
     }
   } else if (confirmatoryResult === 'Negative') {
-    run(`UPDATE NonNegativeRecord SET Status='Closed', ClosedDate=CURRENT_TIMESTAMP WHERE TestID=?`, [req.params.id]);
+    await runAsync(`UPDATE NonNegativeRecord SET Status='Closed', ClosedDate=CURRENT_TIMESTAMP WHERE TestID=?`, [req.params.id]);
   } else if (confirmatoryResult?.startsWith('Lab Unable to Test')) {
-    run(`UPDATE NonNegativeRecord SET Status='In Review' WHERE TestID=?`, [req.params.id]);
+    await runAsync(`UPDATE NonNegativeRecord SET Status='In Review' WHERE TestID=?`, [req.params.id]);
   }
 
-  logAudit(null, 'UPDATE', 'AODTest', req.params.id, `Lab result: ${confirmatoryResult}${detectedSubstances ? ' | ' + detectedSubstances : ''}`);
+  await logAudit(null, 'UPDATE', 'AODTest', req.params.id, `Lab result: ${confirmatoryResult}${detectedSubstances ? ' | ' + detectedSubstances : ''}`);
 
   // Fire auto-email rules (non-blocking)
   fireEmailRules('lab_result', parseInt(req.params.id)).catch(() => {});
@@ -2779,7 +2796,7 @@ app.post('/api/tests/:id/lab-result', (req, res) => {
 // NON-NEGATIVE ROUTES
 // ============================================
 
-app.get('/api/nonnegative', (req, res) => {
+app.get('/api/nonnegative', async (req, res) => {
   const { status, search, personId } = req.query;
   let sql = `
     SELECT nn.*, t.TestNumber, t.TestDate, t.TestTime,
@@ -2809,11 +2826,11 @@ app.get('/api/nonnegative', (req, res) => {
     params.push(s, s, s, s);
   }
   sql += ' ORDER BY t.TestDate DESC';
-  res.json(query(sql, params));
+  res.json(await queryAsync(sql, params));
 });
 
-app.get('/api/nonnegative/:id', (req, res) => {
-  const record = queryOne(`
+app.get('/api/nonnegative/:id', async (req, res) => {
+  const record = await queryOneAsync(`
     SELECT nn.*,
       t.TestID, t.TestNumber, t.TestDate, t.TestTime,
       t.OralUndertaken, t.OralResult, t.OralSubstances, t.OralControlLines,
@@ -2842,9 +2859,9 @@ app.get('/api/nonnegative/:id', (req, res) => {
   res.json(record);
 });
 
-app.put('/api/nonnegative/:id', (req, res) => {
+app.put('/api/nonnegative/:id', async (req, res) => {
   const { followUpAction, status, closureReason } = req.body;
-  const prev = queryOne('SELECT Status FROM NonNegativeRecord WHERE NNID=?', [req.params.id]);
+  const prev = await queryOneAsync('SELECT Status FROM NonNegativeRecord WHERE NNID=?', [req.params.id]);
   const updates = ['FollowUpAction=?', 'Status=?', 'UpdatedAt=CURRENT_TIMESTAMP'];
   const params = [followUpAction ?? null, status];
   if (status === 'Closed' && prev?.Status !== 'Closed') {
@@ -2852,17 +2869,17 @@ app.put('/api/nonnegative/:id', (req, res) => {
     params.push(null, closureReason ?? null);
   }
   params.push(req.params.id);
-  run(`UPDATE NonNegativeRecord SET ${updates.join(', ')} WHERE NNID=?`, params);
-  logAudit(null, 'UPDATE', 'NonNegativeRecord', req.params.id, `Status â†’ ${status}${followUpAction ? ' | Action: ' + followUpAction : ''}`);
+  await runAsync(`UPDATE NonNegativeRecord SET ${updates.join(', ')} WHERE NNID=?`, params);
+  await logAudit(null, 'UPDATE', 'NonNegativeRecord', req.params.id, `Status â†’ ${status}${followUpAction ? ' | Action: ' + followUpAction : ''}`);
   res.json({ message: 'Record updated' });
 });
 
-app.put('/api/nonnegative/:id/lab', (req, res) => {
+app.put('/api/nonnegative/:id/lab', async (req, res) => {
   const { labReference, confirmatoryResult, confirmatoryResultDate, medicationReviewStatus,
           medicationReviewNotes, detectedSubstances, labDrugDetails, creatinine, labComments } = req.body;
-  const record = queryOne('SELECT TestID FROM NonNegativeRecord WHERE NNID=?', [req.params.id]);
+  const record = await queryOneAsync('SELECT TestID FROM NonNegativeRecord WHERE NNID=?', [req.params.id]);
   if (!record) return res.status(404).json({ error: 'Not found' });
-  run(`UPDATE AODTest SET
+  await runAsync(`UPDATE AODTest SET
     LabReference=?, ConfirmatoryResult=?, ConfirmatoryResultDate=?,
     MedicationReviewStatus=?, MedicationReviewNotes=?,
     DetectedSubstances=?, LabDrugDetails=?, Creatinine=?, LabComments=?,
@@ -2872,14 +2889,14 @@ app.put('/api/nonnegative/:id/lab', (req, res) => {
      medicationReviewStatus ?? null, medicationReviewNotes ?? null,
      detectedSubstances ?? null, labDrugDetails ?? null, creatinine ?? null, labComments ?? null,
      record.TestID]);
-  logAudit(null, 'UPDATE', 'NonNegativeRecord', req.params.id, `Lab result: ${confirmatoryResult || 'updated'}`);
+  await logAudit(null, 'UPDATE', 'NonNegativeRecord', req.params.id, `Lab result: ${confirmatoryResult || 'updated'}`);
   res.json({ message: 'Lab result updated' });
 });
 
-app.get('/api/nonnegative/:id/history', (req, res) => {
-  const record = queryOne('SELECT TestID FROM NonNegativeRecord WHERE NNID=?', [req.params.id]);
+app.get('/api/nonnegative/:id/history', async (req, res) => {
+  const record = await queryOneAsync('SELECT TestID FROM NonNegativeRecord WHERE NNID=?', [req.params.id]);
   if (!record) return res.status(404).json({ error: 'Not found' });
-  const history = query(`
+  const history = await queryAsync(`
     SELECT al.AuditID, al.Action, al.RecordType, al.RecordID, al.Description,
            al.Timestamp as CreatedAt, u.FullName as UserName
     FROM AuditLog al
@@ -2891,22 +2908,22 @@ app.get('/api/nonnegative/:id/history', (req, res) => {
   res.json(history);
 });
 
-app.post('/api/nonnegative/:id/notes', (req, res) => {
+app.post('/api/nonnegative/:id/notes', async (req, res) => {
   const { noteText } = req.body;
   if (!noteText?.trim()) return res.status(400).json({ error: 'Note text required' });
-  run(`INSERT INTO NonNegativeNote (NNID, NoteText, CreatedBy) VALUES (?, ?, ?)`, [req.params.id, noteText, null]);
-  logAudit(null, 'CREATE', 'NonNegativeNote', req.params.id, `Note added`);
+  await runAsync(`INSERT INTO NonNegativeNote (NNID, NoteText, CreatedBy) VALUES (?, ?, ?)`, [req.params.id, noteText, null]);
+  await logAudit(null, 'CREATE', 'NonNegativeNote', req.params.id, `Note added`);
   res.json({ message: 'Note added' });
 });
 
 // Close non-negative case by TestID
-app.post('/api/nonnegative/:testId/close', (req, res) => {
-  const record = queryOne('SELECT NNID FROM NonNegativeRecord WHERE TestID = ?', [req.params.testId]);
+app.post('/api/nonnegative/:testId/close', async (req, res) => {
+  const record = await queryOneAsync('SELECT NNID FROM NonNegativeRecord WHERE TestID = ?', [req.params.testId]);
   if (!record) return res.status(404).json({ error: 'Non-negative record not found' });
-  
+
   try {
-    run(`UPDATE NonNegativeRecord SET Status = 'Closed', ClosedDate = CURRENT_TIMESTAMP WHERE NNID = ?`, [record.NNID]);
-    logAudit(null, 'UPDATE', 'NonNegativeRecord', record.NNID, `Case closed via API`);
+    await runAsync(`UPDATE NonNegativeRecord SET Status = 'Closed', ClosedDate = CURRENT_TIMESTAMP WHERE NNID = ?`, [record.NNID]);
+    await logAudit(null, 'UPDATE', 'NonNegativeRecord', record.NNID, `Case closed via API`);
     res.json({ message: 'Case closed' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2914,17 +2931,17 @@ app.post('/api/nonnegative/:testId/close', (req, res) => {
 });
 
 // Update non-negative status by TestID
-app.put('/api/nonnegative/:testId/status', (req, res) => {
+app.put('/api/nonnegative/:testId/status', async (req, res) => {
   const { status } = req.body;
   if (!status) return res.status(400).json({ error: 'Status required' });
-  
-  const record = queryOne('SELECT NNID FROM NonNegativeRecord WHERE TestID = ?', [req.params.testId]);
+
+  const record = await queryOneAsync('SELECT NNID FROM NonNegativeRecord WHERE TestID = ?', [req.params.testId]);
   if (!record) return res.status(404).json({ error: 'Non-negative record not found' });
-  
+
   try {
     const closedDate = status === 'Closed' ? 'CURRENT_TIMESTAMP' : 'NULL';
-    run(`UPDATE NonNegativeRecord SET Status = ?, ClosedDate = ${closedDate} WHERE NNID = ?`, [status, record.NNID]);
-    logAudit(null, 'UPDATE', 'NonNegativeRecord', record.NNID, `Status changed to ${status}`);
+    await runAsync(`UPDATE NonNegativeRecord SET Status = ?, ClosedDate = ${closedDate} WHERE NNID = ?`, [status, record.NNID]);
+    await logAudit(null, 'UPDATE', 'NonNegativeRecord', record.NNID, `Status changed to ${status}`);
     res.json({ message: 'Status updated' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2949,7 +2966,7 @@ const requireAdmin = adminAuth;
 
 // Ensure AppSettings table exists
 try {
-  run(`CREATE TABLE IF NOT EXISTS AppSettings (
+  await runAsync(`CREATE TABLE IF NOT EXISTS AppSettings (
     SettingID INTEGER PRIMARY KEY AUTOINCREMENT,
     SettingKey TEXT UNIQUE NOT NULL,
     SettingValue TEXT,
@@ -2959,9 +2976,9 @@ try {
 ensureColumn('AppSettings', 'ArchiveSettings', 'ArchiveSettings TEXT');
 
 // Get admin settings (AppSettings JSON blob)
-app.get('/api/admin/app-settings', (req, res) => {
+app.get('/api/admin/app-settings', async (req, res) => {
   try {
-    const settings = queryOne(`SELECT SettingValue FROM AppSettings WHERE SettingKey = 'admin'`) || {};
+    const settings = await queryOneAsync(`SELECT SettingValue FROM AppSettings WHERE SettingKey = 'admin'`) || {};
     const parsed = settings.SettingValue ? JSON.parse(settings.SettingValue) : {};
     // Hydrate patientTrackerConfig defaults if not yet saved
     if (!parsed.patientTrackerConfig) {
@@ -2990,17 +3007,17 @@ app.get('/api/admin/app-settings', (req, res) => {
 });
 
 // Update admin settings (deep-merge so partial updates don't clobber other keys)
-app.put('/api/admin/app-settings', (req, res) => {
+app.put('/api/admin/app-settings', async (req, res) => {
   const incoming = req.body;
   try {
-    const row = queryOne(`SELECT SettingValue FROM AppSettings WHERE SettingKey = 'admin'`);
+    const row = await queryOneAsync(`SELECT SettingValue FROM AppSettings WHERE SettingKey = 'admin'`);
     const existing = row?.SettingValue ? JSON.parse(row.SettingValue) : {};
     const merged = { ...existing, ...incoming };
     const jsonValue = JSON.stringify(merged);
     if (row) {
-      run(`UPDATE AppSettings SET SettingValue = ?, UpdatedAt = CURRENT_TIMESTAMP WHERE SettingKey = 'admin'`, [jsonValue]);
+      await runAsync(`UPDATE AppSettings SET SettingValue = ?, UpdatedAt = CURRENT_TIMESTAMP WHERE SettingKey = 'admin'`, [jsonValue]);
     } else {
-      run(`INSERT INTO AppSettings (SettingKey, SettingValue) VALUES ('admin', ?)`, [jsonValue]);
+      await runAsync(`INSERT INTO AppSettings (SettingKey, SettingValue) VALUES ('admin', ?)`, [jsonValue]);
     }
     res.json({ message: 'Settings updated' });
   } catch (err) {
@@ -3012,17 +3029,17 @@ app.put('/api/admin/app-settings', (req, res) => {
 // REPORTS
 // ============================================
 
-app.get('/api/reports/weekly', (req, res) => {
+app.get('/api/reports/weekly', async (req, res) => {
   const { startDate, endDate, employers } = req.query;
-  
+
   // Parse employer IDs if provided
   const employerIds = employers ? employers.split(',').map(id => parseInt(id)).filter(id => !isNaN(id)) : null;
-  const employerFilter = employerIds && employerIds.length > 0 
-    ? `AND p.EmployerID IN (${employerIds.join(',')})` 
+  const employerFilter = employerIds && employerIds.length > 0
+    ? `AND p.EmployerID IN (${employerIds.join(',')})`
     : '';
-  
+
   // Test counts by type
-  const byType = query(`
+  const byType = await queryAsync(`
     SELECT tt.Name, tt.Code, COUNT(*) as Count
     FROM AODTest t
     JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
@@ -3030,10 +3047,10 @@ app.get('/api/reports/weekly', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY tt.TestTypeID
   `, [startDate, endDate]);
-  
+
   // Total tests
-  const totals = query(`
-    SELECT 
+  const totals = await queryAsync(`
+    SELECT
       COUNT(*) as TotalTests,
       SUM(CASE WHEN t.IsNonNegative = 1 THEN 1 ELSE 0 END) as NonNegativeCount,
       SUM(CASE WHEN t.FinalBACOutcome = 'Positive' THEN 1 ELSE 0 END) as PositiveBACCount,
@@ -3042,17 +3059,17 @@ app.get('/api/reports/weekly', (req, res) => {
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
-  
+
   // DNA count
-  const dnaType = queryOne('SELECT TestTypeID FROM TestType WHERE Code = ?', ['DNA']);
-  const dnaCount = queryOne(`
+  const dnaType = await queryOneAsync('SELECT TestTypeID FROM TestType WHERE Code = ?', ['DNA']);
+  const dnaCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestTypeID = ? AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [dnaType?.TestTypeID, startDate, endDate]);
-  
+
   // By worker type
-  const byWorkerType = query(`
+  const byWorkerType = await queryAsync(`
     SELECT wt.Name, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3060,9 +3077,9 @@ app.get('/api/reports/weekly', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY wt.WorkerTypeID
   `, [startDate, endDate]);
-  
+
   // By employer category (Employee/Contractor)
-  const byEmployerCategory = query(`
+  const byEmployerCategory = await queryAsync(`
     SELECT e.Category, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3070,21 +3087,21 @@ app.get('/api/reports/weekly', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY e.Category
   `, [startDate, endDate]);
-  
+
   // RFT count (Referred for Further Testing)
-  const rftCount = queryOne(`
+  const rftCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.RFT = 1 AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
-  
+
   // Pending lab results
-  const pendingLabCount = queryOne(`
+  const pendingLabCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestStatus = 'Pending Lab' AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
-  
+
   // Return report data
   res.json({
     byType,
@@ -3101,41 +3118,41 @@ app.get('/api/reports/weekly', (req, res) => {
 // SCHEDULING AND RANDOM SELECTION
 // ============================================
 
-app.post('/api/schedule/random', (req, res) => {
+app.post('/api/schedule/random', async (req, res) => {
   const { date, count, employerId, workerTypeId } = req.body;
-  
+
   // Get eligible persons
   let sql = 'SELECT PersonID, FullName FROM Person WHERE IsActive = 1';
   const params = [];
   if (employerId) { sql += ' AND EmployerID = ?'; params.push(employerId); }
   if (workerTypeId) { sql += ' AND WorkerTypeID = ?'; params.push(workerTypeId); }
-  
-  const eligible = query(sql, params);
-  
+
+  const eligible = await queryAsync(sql, params);
+
   if (eligible.length === 0) {
     return res.status(400).json({ error: 'No eligible persons found' });
   }
-  
+
   // Random selection
   const shuffled = eligible.sort(() => Math.random() - 0.5);
   const selected = shuffled.slice(0, Math.min(count, shuffled.length));
-  
+
   // Create scheduled tests â€” each gets a unique TestNumber at scheduling time
   const batchId = `RND-${Date.now()}`;
-  const randomTypeId = queryOne('SELECT TestTypeID FROM TestType WHERE Code = ?', ['RND'])?.TestTypeID;
-  
-  const scheduled = selected.map(p => {
-    const testNumber = generateTestNumber();
-    run(`INSERT INTO ScheduledTest (PersonID, ScheduledDate, TestTypeID, RandomSelectionBatchID, CreatedBy, TestNumber)
+  const randomTypeId = (await queryOneAsync('SELECT TestTypeID FROM TestType WHERE Code = ?', ['RND']))?.TestTypeID;
+
+  const scheduled = await Promise.all(selected.map(async p => {
+    const testNumber = await generateTestNumber();
+    await runAsync(`INSERT INTO ScheduledTest (PersonID, ScheduledDate, TestTypeID, RandomSelectionBatchID, CreatedBy, TestNumber)
       VALUES (?, ?, ?, ?, ?, ?)`, [p.PersonID, date, randomTypeId, batchId, null, testNumber]);
     return { personId: p.PersonID, fullName: p.FullName, testNumber };
-  });
-  
-  logAudit(null, 'CREATE', 'ScheduledTest', null, `Random selection: ${selected.length} persons for ${date}`);
+  }));
+
+  await logAudit(null, 'CREATE', 'ScheduledTest', null, `Random selection: ${selected.length} persons for ${date}`);
   res.json({ batchId, count: selected.length, scheduled });
 });
 
-app.get('/api/schedule', (req, res) => {
+app.get('/api/schedule', async (req, res) => {
   const { date, status } = req.query;
   let sql = `
     SELECT st.*, p.FullName as PersonName, p.BadgeNumber, e.CompanyName as EmployerName, tt.Name as TestTypeName
@@ -3149,16 +3166,16 @@ app.get('/api/schedule', (req, res) => {
   if (date) { sql += ' AND st.ScheduledDate = ?'; params.push(date); }
   if (status) { sql += ' AND st.Status = ?'; params.push(status); }
   sql += ' ORDER BY st.ScheduledDate DESC, p.FullName';
-  
-  res.json(query(sql, params));
+
+  res.json(await queryAsync(sql, params));
 });
 
-app.put('/api/schedule/:id', (req, res) => {
+app.put('/api/schedule/:id', async (req, res) => {
   try {
     const { status, notes, scheduledDate, scheduledTime, testTypeId, changeReason } = req.body;
 
     // Fetch current record to detect date change
-    const current = queryOne('SELECT * FROM ScheduledTest WHERE ScheduleID = ?', [req.params.id]);
+    const current = await queryOneAsync('SELECT * FROM ScheduledTest WHERE ScheduleID = ?', [req.params.id]);
     if (!current) return res.status(404).json({ error: 'Scheduled test not found' });
 
     const dateChanged = scheduledDate !== undefined && scheduledDate !== current.ScheduledDate;
@@ -3198,19 +3215,19 @@ app.put('/api/schedule/:id', (req, res) => {
 
     params.push(req.params.id);
     const sql = `UPDATE ScheduledTest SET ${updates.join(', ')} WHERE ScheduleID = ?`;
-    run(sql, params);
+    await runAsync(sql, params);
 
     // If DNA status, create attendance record
     if (status === 'DNA') {
-      const sched = queryOne('SELECT * FROM ScheduledTest WHERE ScheduleID = ?', [req.params.id]);
-      run(`
+      const sched = await queryOneAsync('SELECT * FROM ScheduledTest WHERE ScheduleID = ?', [req.params.id]);
+      await runAsync(`
         INSERT INTO AttendanceRecord (PersonID, ScheduledDate, ScheduleID, Reason, CreatedBy)
         VALUES (?, ?, ?, ?, ?)
       `, [sched.PersonID, sched.ScheduledDate, req.params.id, notes, null]);
     }
 
     // Fetch updated record
-    const updated = queryOne(`
+    const updated = await queryOneAsync(`
       SELECT st.*, p.FullName as PersonName, p.BadgeNumber,
              e.CompanyName as EmployerName, tt.Name as TestTypeName
       FROM ScheduledTest st
@@ -3226,12 +3243,12 @@ app.put('/api/schedule/:id', (req, res) => {
   }
 });
 
-app.delete('/api/schedule/:id', (req, res) => {
+app.delete('/api/schedule/:id', async (req, res) => {
   try {
-    const sched = queryOne('SELECT * FROM ScheduledTest WHERE ScheduleID = ?', [req.params.id]);
+    const sched = await queryOneAsync('SELECT * FROM ScheduledTest WHERE ScheduleID = ?', [req.params.id]);
     if (!sched) return res.status(404).json({ error: 'Not found' });
-    run('DELETE FROM ScheduledTest WHERE ScheduleID = ?', [req.params.id]);
-    logAudit(null, 'DELETE', 'ScheduledTest', req.params.id, `Deleted scheduled test for PersonID ${sched.PersonID}`);
+    await runAsync('DELETE FROM ScheduledTest WHERE ScheduleID = ?', [req.params.id]);
+    await logAudit(null, 'DELETE', 'ScheduledTest', req.params.id, `Deleted scheduled test for PersonID ${sched.PersonID}`);
     res.json({ message: 'Deleted' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -3240,13 +3257,13 @@ app.delete('/api/schedule/:id', (req, res) => {
 // AOD ANALYTICS â€” flexible date + employer filter
 // ============================================
 
-app.get('/api/reports/analytics', (req, res) => {
+app.get('/api/reports/analytics', async (req, res) => {
   const { startDate, endDate, employers } = req.query;
   if (!startDate || !endDate) return res.status(400).json({ error: 'startDate and endDate required' });
 
-  const { filter: empFilter } = buildEmployerFilter(employers);
+  const { filter: empFilter } = await buildEmployerFilter(employers);
 
-  const totals = queryOne(`
+  const totals = await queryOneAsync(`
     SELECT
       COUNT(*) as TotalTests,
       SUM(CASE WHEN t.IsNonNegative = 1 THEN 1 ELSE 0 END) as NonNegativeCount,
@@ -3257,7 +3274,7 @@ app.get('/api/reports/analytics', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${empFilter}
   `, [startDate, endDate]);
 
-  const byType = query(`
+  const byType = await queryAsync(`
     SELECT tt.Name, tt.Code, COUNT(*) as Count,
            SUM(CASE WHEN t.IsNonNegative = 1 THEN 1 ELSE 0 END) as NonNegCount
     FROM AODTest t
@@ -3267,7 +3284,7 @@ app.get('/api/reports/analytics', (req, res) => {
     GROUP BY tt.TestTypeID ORDER BY Count DESC
   `, [startDate, endDate]);
 
-  const drugOutcomes = query(`
+  const drugOutcomes = await queryAsync(`
     SELECT COALESCE(t.FinalDrugOutcome, 'Not Tested') as Outcome, COUNT(*) as Count
     FROM AODTest t JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${empFilter}
@@ -3275,14 +3292,14 @@ app.get('/api/reports/analytics', (req, res) => {
     GROUP BY t.FinalDrugOutcome ORDER BY Count DESC
   `, [startDate, endDate]);
 
-  const bacOutcomes = query(`
+  const bacOutcomes = await queryAsync(`
     SELECT COALESCE(t.FinalBACOutcome, 'Not Tested') as Outcome, COUNT(*) as Count
     FROM AODTest t JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${empFilter} AND t.BACUndertaken = 1
     GROUP BY t.FinalBACOutcome ORDER BY Count DESC
   `, [startDate, endDate]);
 
-  const byEmployer = query(`
+  const byEmployer = await queryAsync(`
     SELECT e.CompanyName, e.Category, COUNT(*) as TotalTests,
            SUM(CASE WHEN t.IsNonNegative = 1 THEN 1 ELSE 0 END) as NonNegCount,
            SUM(CASE WHEN t.FinalBACOutcome = 'Positive' THEN 1 ELSE 0 END) as PosBACCount,
@@ -3294,7 +3311,7 @@ app.get('/api/reports/analytics', (req, res) => {
     GROUP BY p.EmployerID ORDER BY TotalTests DESC
   `, [startDate, endDate]);
 
-  const byCategory = query(`
+  const byCategory = await queryAsync(`
     SELECT COALESCE(e.Category, 'Unknown') as Category, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3303,7 +3320,7 @@ app.get('/api/reports/analytics', (req, res) => {
     GROUP BY e.Category ORDER BY Count DESC
   `, [startDate, endDate]);
 
-  const nonNegatives = query(`
+  const nonNegatives = await queryAsync(`
     SELECT t.TestID, t.TestNumber, t.TestDate,
            t.FinalDrugOutcome, t.FinalBACOutcome, t.OralResult,
            t.BACInitialValue, t.BACFinalValue, t.ConfirmatoryResult,
@@ -3318,7 +3335,7 @@ app.get('/api/reports/analytics', (req, res) => {
     ORDER BY t.TestDate DESC
   `, [startDate, endDate]);
 
-  const dnaTests = query(`
+  const dnaTests = await queryAsync(`
     SELECT t.TestDate, p.FullName, e.CompanyName, t.Notes
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3346,9 +3363,9 @@ app.get('/api/reports/analytics.xlsx', async (req, res) => {
   const { startDate, endDate, employers } = req.query;
   if (!startDate || !endDate) return res.status(400).json({ error: 'startDate and endDate required' });
 
-  const { filter: empFilter } = buildEmployerFilter(employers);
+  const { filter: empFilter } = await buildEmployerFilter(employers);
 
-  const rawTests = query(`
+  const rawTests = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, t.TestTime,
            p.FullName as PersonName, e.CompanyName, e.Category as WorkerType,
            tt.Name as TestType,
@@ -3408,11 +3425,11 @@ app.get('/api/reports/analytics.xlsx', async (req, res) => {
 });
 
 // â”€â”€ DNA / NON-ATTENDANCE REPORT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-app.get('/api/reports/dna', (req, res) => {
+app.get('/api/reports/dna', async (req, res) => {
   const { startDate, endDate, employers } = req.query;
   if (!startDate || !endDate) return res.status(400).json({ error: 'startDate and endDate required' });
 
-  const { filter: empFilter } = buildEmployerFilter(employers);
+  const { filter: empFilter } = await buildEmployerFilter(employers);
 
   const baseJoin = `FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3423,7 +3440,7 @@ app.get('/api/reports/dna', (req, res) => {
       AND t.TestDate BETWEEN ? AND ? ${empFilter}`;
 
   // Totals
-  const totals = queryOne(`
+  const totals = await queryOneAsync(`
     SELECT COUNT(t.TestID) as Total,
            SUM(CASE WHEN e.Category = 'SCJV Staff' THEN 1 ELSE 0 END) as SCJVCount,
            SUM(CASE WHEN e.Category = 'Contractor' THEN 1 ELSE 0 END) as ContractorCount,
@@ -3431,14 +3448,14 @@ app.get('/api/reports/dna', (req, res) => {
     ${baseJoin}`, [startDate, endDate]);
 
   // By company
-  const byCompany = query(`
+  const byCompany = await queryAsync(`
     SELECT e.CompanyName, e.Category, COUNT(t.TestID) as Count,
            COUNT(DISTINCT t.PersonID) as UniquePersons
     ${baseJoin}
     GROUP BY p.EmployerID ORDER BY Count DESC`, [startDate, endDate]);
 
   // By month
-  const byMonth = query(`
+  const byMonth = await queryAsync(`
     SELECT strftime('%Y-%m', t.TestDate) as Month,
            COUNT(t.TestID) as Total,
            SUM(CASE WHEN e.Category = 'SCJV Staff'  THEN 1 ELSE 0 END) as SCJV,
@@ -3447,7 +3464,7 @@ app.get('/api/reports/dna', (req, res) => {
     GROUP BY Month ORDER BY Month ASC`, [startDate, endDate]);
 
   // Repeat DNA (2+ times within period)
-  const repeatOffenders = query(`
+  const repeatOffenders = await queryAsync(`
     SELECT p.FullName, e.CompanyName, e.Category,
            COUNT(t.TestID) as DNACount,
            MIN(t.TestDate) as FirstDNA,
@@ -3458,7 +3475,7 @@ app.get('/api/reports/dna', (req, res) => {
     ORDER BY DNACount DESC, LastDNA DESC`, [startDate, endDate]);
 
   // Full detail list
-  const detail = query(`
+  const detail = await queryAsync(`
     SELECT t.TestID, t.TestNumber, t.TestDate, t.TestTime,
            p.FullName, e.CompanyName, e.Category as WorkerType,
            c.Name as ClinicianName, t.Notes
@@ -3469,9 +3486,9 @@ app.get('/api/reports/dna', (req, res) => {
 });
 
 // â”€â”€ PENDING REPORT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-app.get('/api/reports/pending', (req, res) => {
+app.get('/api/reports/pending', async (req, res) => {
   const { employers } = req.query;
-  const { filter: empFilter } = buildEmployerFilter(employers);
+  const { filter: empFilter } = await buildEmployerFilter(employers);
 
   const testCols = `t.TestID, t.TestNumber, t.TestDate, t.TestTime,
     p.FullName, e.CompanyName, e.Category as WorkerType,
@@ -3488,7 +3505,7 @@ app.get('/api/reports/pending', (req, res) => {
     LEFT JOIN Clinician c ON t.ClinicianID = c.ClinicianID`;
 
   // 1. Pending Lab â€” sent to lab, awaiting confirmatory result
-  const pendingLab = query(
+  const pendingLab = await queryAsync(
     `SELECT ${testCols}, t.LabSentDate as SentDate ${testJoins}
      WHERE t.TestStatus = 'Pending Lab'
        AND t.SampleSentToLab = 1
@@ -3498,21 +3515,21 @@ app.get('/api/reports/pending', (req, res) => {
     []);
 
   // 2. Action Required
-  const actionRequired = query(
+  const actionRequired = await queryAsync(
     `SELECT ${testCols} ${testJoins}
      WHERE t.TestStatus = 'Action Required' ${empFilter}
      ORDER BY t.TestDate ASC`,
     []);
 
   // 3. Review Required
-  const reviewRequired = query(
+  const reviewRequired = await queryAsync(
     `SELECT ${testCols} ${testJoins}
      WHERE t.TestStatus = 'Review Required' ${empFilter}
      ORDER BY t.TestDate ASC`,
     []);
 
   // 4. Open Non-Negatives (not yet Closed)
-  const openNonNeg = query(
+  const openNonNeg = await queryAsync(
     `SELECT ${testCols},
             nn.Status as CaseStatus, nn.FollowUpAction, nn.DetectedSubstances as NNSubstances
      ${testJoins}
@@ -3523,7 +3540,7 @@ app.get('/api/reports/pending', (req, res) => {
     []);
 
   // 5. Overdue Scheduled Tests (scheduled date has passed, still Scheduled/Pending)
-  const overdueScheduled = query(
+  const overdueScheduled = await queryAsync(
     `SELECT s.ScheduleID, s.ScheduledDate, s.ScheduledTime, s.Status as ScheduleStatus, s.Notes,
             p.FullName, e.CompanyName, tt.Name as TestTypeName,
             c.Name as ClinicianName,
@@ -3540,7 +3557,7 @@ app.get('/api/reports/pending', (req, res) => {
     []);
 
   // 6. Awaiting Medication Review
-  const medicationReview = query(
+  const medicationReview = await queryAsync(
     `SELECT ${testCols}, t.DeclaredMedications, t.MedicationReviewStatus, t.MedicationReviewNotes
      ${testJoins}
      WHERE t.MedicationReviewStatus IN ('Inconsistent','Pending','Required')
@@ -3567,11 +3584,11 @@ app.get('/api/reports/pending', (req, res) => {
 });
 
 // â”€â”€ VARIATION REPORT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-app.get('/api/reports/variation', (req, res) => {
+app.get('/api/reports/variation', async (req, res) => {
   const { startDate, endDate, employers } = req.query;
   if (!startDate || !endDate) return res.status(400).json({ error: 'startDate and endDate required' });
 
-  const { filter: empFilter } = buildEmployerFilter(employers);
+  const { filter: empFilter } = await buildEmployerFilter(employers);
 
   const base = `FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3585,14 +3602,14 @@ app.get('/api/reports/variation', (req, res) => {
     t.UrineUndertaken, t.UrineResult, t.FinalDrugOutcome, t.FinalBACOutcome,
     t.ConfirmatoryResult, t.TestStatus, t.Notes`;
 
-  const dnaWithResults = query(
+  const dnaWithResults = await queryAsync(
     `SELECT ${cols}, 'DNA with results recorded' as VariationReason ${base}
      AND tt.Code = 'DNA'
      AND (t.BACInitialValue > 0 OR (t.OralUndertaken = 1 AND t.OralResult IS NOT NULL)
           OR t.UrineUndertaken = 1)`,
     [startDate, endDate]);
 
-  const noUndertakings = query(
+  const noUndertakings = await queryAsync(
     `SELECT ${cols}, 'No test undertakings recorded' as VariationReason ${base}
      AND tt.Code != 'DNA'
      AND (t.OralUndertaken = 0 OR t.OralUndertaken IS NULL)
@@ -3600,28 +3617,28 @@ app.get('/api/reports/variation', (req, res) => {
      AND (t.UrineUndertaken= 0 OR t.UrineUndertaken IS NULL)`,
     [startDate, endDate]);
 
-  const missingNonNegFlag = query(
+  const missingNonNegFlag = await queryAsync(
     `SELECT ${cols}, 'Non-negative outcome without IsNonNegative flag' as VariationReason ${base}
      AND (t.FinalDrugOutcome IN ('Non-Negative','Confirmed Positive','Confirmed - Pending Review','Pending Confirmation')
           OR t.FinalBACOutcome = 'Positive')
      AND (t.IsNonNegative = 0 OR t.IsNonNegative IS NULL)`,
     [startDate, endDate]);
 
-  const bacMismatch = query(
+  const bacMismatch = await queryAsync(
     `SELECT ${cols}, 'Positive BAC value but Negative/null outcome' as VariationReason ${base}
      AND t.BACUndertaken = 1
      AND (t.BACInitialValue > 0 OR t.BACFinalValue > 0)
      AND (t.FinalBACOutcome = 'Negative' OR t.FinalBACOutcome IS NULL)`,
     [startDate, endDate]);
 
-  const labNoResult = query(
+  const labNoResult = await queryAsync(
     `SELECT ${cols}, 'Sample sent to lab â€” no result, not pending' as VariationReason ${base}
      AND t.SampleSentToLab = 1
      AND (t.ConfirmatoryResult IS NULL OR t.ConfirmatoryResult = '')
      AND t.TestStatus NOT IN ('Pending Lab','Action Required','Review Required')`,
     [startDate, endDate]);
 
-  const oralMismatch = query(
+  const oralMismatch = await queryAsync(
     `SELECT ${cols}, 'Oral Non-Negative but final outcome Negative' as VariationReason ${base}
      AND t.OralResult IN ('Non-Negative','Non- Negative')
      AND t.FinalDrugOutcome = 'Negative'`,
@@ -3716,13 +3733,13 @@ const CQ_SELECT = `
   JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
   LEFT JOIN Clinician c ON t.ClinicianID = c.ClinicianID`;
 
-app.get('/api/reports/custom-query', (req, res) => {
+app.get('/api/reports/custom-query', async (req, res) => {
   if (!req.query.startDate || !req.query.endDate)
     return res.status(400).json({ error: 'startDate and endDate required' });
 
   const { conditions, params } = buildCustomQueryConditions(req.query);
 
-  const rows = query(`${CQ_SELECT}
+  const rows = await queryAsync(`${CQ_SELECT}
     WHERE ${conditions.join(' AND ')}
     ORDER BY t.TestDate DESC, p.FullName
     LIMIT 2000`, params);
@@ -3742,7 +3759,7 @@ app.get('/api/reports/custom-query.xlsx', async (req, res) => {
     return res.status(400).json({ error: 'startDate and endDate required' });
 
   const { conditions, params } = buildCustomQueryConditions(req.query);
-  const rows = query(`${CQ_SELECT}
+  const rows = await queryAsync(`${CQ_SELECT}
     WHERE ${conditions.join(' AND ')}
     ORDER BY t.TestDate DESC, p.FullName
     LIMIT 5000`, params);
@@ -3800,17 +3817,17 @@ app.get('/api/reports/custom-query.xlsx', async (req, res) => {
 // REPORTS
 // ============================================
 
-app.get('/api/reports/weekly', (req, res) => {
+app.get('/api/reports/weekly', async (req, res) => {
   const { startDate, endDate, employers } = req.query;
-  
+
   // Parse employer IDs if provided
   const employerIds = employers ? employers.split(',').map(id => parseInt(id)).filter(id => !isNaN(id)) : null;
-  const employerFilter = employerIds && employerIds.length > 0 
-    ? `AND p.EmployerID IN (${employerIds.join(',')})` 
+  const employerFilter = employerIds && employerIds.length > 0
+    ? `AND p.EmployerID IN (${employerIds.join(',')})`
     : '';
-  
+
   // Test counts by type
-  const byType = query(`
+  const byType = await queryAsync(`
     SELECT tt.Name, tt.Code, COUNT(*) as Count
     FROM AODTest t
     JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
@@ -3818,10 +3835,10 @@ app.get('/api/reports/weekly', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY tt.TestTypeID
   `, [startDate, endDate]);
-  
+
   // Total tests
-  const totals = query(`
-    SELECT 
+  const totals = await queryAsync(`
+    SELECT
       COUNT(*) as TotalTests,
       SUM(CASE WHEN t.IsNonNegative = 1 THEN 1 ELSE 0 END) as NonNegativeCount,
       SUM(CASE WHEN t.FinalBACOutcome = 'Positive' THEN 1 ELSE 0 END) as PositiveBACCount,
@@ -3830,17 +3847,17 @@ app.get('/api/reports/weekly', (req, res) => {
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
-  
+
   // DNA count
-  const dnaType = queryOne('SELECT TestTypeID FROM TestType WHERE Code = ?', ['DNA']);
-  const dnaCount = queryOne(`
+  const dnaType = await queryOneAsync('SELECT TestTypeID FROM TestType WHERE Code = ?', ['DNA']);
+  const dnaCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestTypeID = ? AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [dnaType?.TestTypeID, startDate, endDate]);
-  
+
   // By worker type
-  const byWorkerType = query(`
+  const byWorkerType = await queryAsync(`
     SELECT wt.Name, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3848,9 +3865,9 @@ app.get('/api/reports/weekly', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY wt.WorkerTypeID
   `, [startDate, endDate]);
-  
+
   // By employer category (Employee/Contractor)
-  const byEmployerCategory = query(`
+  const byEmployerCategory = await queryAsync(`
     SELECT e.Category, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3858,39 +3875,39 @@ app.get('/api/reports/weekly', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY e.Category
   `, [startDate, endDate]);
-  
+
   // RFT count (Referred for Further Testing)
-  const rftCount = queryOne(`
+  const rftCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.RFT = 1 AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
-  
+
   // Pending lab results
-  const pendingLabCount = queryOne(`
+  const pendingLabCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestStatus = 'Pending Lab' AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
-  
+
   // Drug outcome breakdown
-  const drugOutcomes = query(`
+  const drugOutcomes = await queryAsync(`
     SELECT t.FinalDrugOutcome as Outcome, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter} AND t.FinalDrugOutcome IS NOT NULL
     GROUP BY t.FinalDrugOutcome
   `, [startDate, endDate]);
-  
+
   // Alcohol outcome breakdown
-  const alcoholOutcomes = query(`
+  const alcoholOutcomes = await queryAsync(`
     SELECT t.FinalBACOutcome as Outcome, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter} AND t.FinalBACOutcome IS NOT NULL
     GROUP BY t.FinalBACOutcome
   `, [startDate, endDate]);
-  
+
   res.json({
     period: { startDate, endDate },
     totals: totals[0] || { TotalTests: 0, NonNegativeCount: 0, PositiveBACCount: 0, NonNegativeDrugCount: 0 },
@@ -3905,13 +3922,13 @@ app.get('/api/reports/weekly', (req, res) => {
   });
 });
 
-app.get('/api/reports/weekly.xlsx', (req, res) => {
+app.get('/api/reports/weekly.xlsx', async (req, res) => {
   const { startDate, endDate, employers } = req.query;
-  
-  const { filter: employerFilter } = buildEmployerFilter(employers);
-  
+
+  const { filter: employerFilter } = await buildEmployerFilter(employers);
+
   // Reuse same queries as JSON endpoint
-  const byType = query(`
+  const byType = await queryAsync(`
     SELECT tt.Name, tt.Code, COUNT(*) as Count
     FROM AODTest t
     JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
@@ -3920,8 +3937,8 @@ app.get('/api/reports/weekly.xlsx', (req, res) => {
     GROUP BY tt.TestTypeID
   `, [startDate, endDate]);
 
-  const totals = query(`
-    SELECT 
+  const totals = await queryAsync(`
+    SELECT
       COUNT(*) as TotalTests,
       SUM(CASE WHEN t.IsNonNegative = 1 THEN 1 ELSE 0 END) as NonNegativeCount,
       SUM(CASE WHEN t.FinalBACOutcome = 'Positive' THEN 1 ELSE 0 END) as PositiveBACCount,
@@ -3931,14 +3948,14 @@ app.get('/api/reports/weekly.xlsx', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
 
-  const dnaType = queryOne('SELECT TestTypeID FROM TestType WHERE Code = ?', ['DNA']);
-  const dnaCount = queryOne(`
+  const dnaType = await queryOneAsync('SELECT TestTypeID FROM TestType WHERE Code = ?', ['DNA']);
+  const dnaCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestTypeID = ? AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [dnaType?.TestTypeID, startDate, endDate]);
 
-  const byWorkerType = query(`
+  const byWorkerType = await queryAsync(`
     SELECT wt.Name, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3947,7 +3964,7 @@ app.get('/api/reports/weekly.xlsx', (req, res) => {
     GROUP BY wt.WorkerTypeID
   `, [startDate, endDate]);
 
-  const byEmployerCategory = query(`
+  const byEmployerCategory = await queryAsync(`
     SELECT e.Category, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3956,19 +3973,19 @@ app.get('/api/reports/weekly.xlsx', (req, res) => {
     GROUP BY e.Category
   `, [startDate, endDate]);
 
-  const rftCount = queryOne(`
+  const rftCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.RFT = 1 AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
 
-  const pendingLabCount = queryOne(`
+  const pendingLabCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestStatus = 'Pending Lab' AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
 
-  const drugOutcomes = query(`
+  const drugOutcomes = await queryAsync(`
     SELECT t.FinalDrugOutcome as Outcome, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -3976,7 +3993,7 @@ app.get('/api/reports/weekly.xlsx', (req, res) => {
     GROUP BY t.FinalDrugOutcome
   `, [startDate, endDate]);
 
-  const alcoholOutcomes = query(`
+  const alcoholOutcomes = await queryAsync(`
     SELECT t.FinalBACOutcome as Outcome, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -4026,24 +4043,24 @@ app.get('/api/reports/weekly.xlsx', (req, res) => {
   res.send(Buffer.from(buffer));
 });
 
-app.get('/api/reports/quarterly.xlsx', (req, res) => {
+app.get('/api/reports/quarterly.xlsx', async (req, res) => {
   const { year, quarter, employers } = req.query;
-  
+
   const quarters = {
     1: { start: `${year}-01-01`, end: `${year}-03-31` },
     2: { start: `${year}-04-01`, end: `${year}-06-30` },
     3: { start: `${year}-07-01`, end: `${year}-09-30` },
     4: { start: `${year}-10-01`, end: `${year}-12-31` }
   };
-  
+
   const { start, end } = quarters[quarter] || quarters[1];
-  
+
   const employerIds = employers ? employers.split(',').map(id => parseInt(id)).filter(id => !isNaN(id)) : null;
-  const employerFilter = employerIds && employerIds.length > 0 
-    ? `AND p.EmployerID IN (${employerIds.join(',')})` 
+  const employerFilter = employerIds && employerIds.length > 0
+    ? `AND p.EmployerID IN (${employerIds.join(',')})`
     : '';
-  
-  const tests = query(`
+
+  const tests = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, t.TestTime, tt.Name as TestTypeName,
            p.FullName as PersonName, e.CompanyName as EmployerName, e.Category as EmployerCategory,
            t.FinalDrugOutcome, t.FinalBACOutcome, t.TestStatus
@@ -4055,7 +4072,7 @@ app.get('/api/reports/quarterly.xlsx', (req, res) => {
     ORDER BY t.TestDate
   `, [start, end]);
 
-  const employerResults = query(`
+  const employerResults = await queryAsync(`
     SELECT e.CompanyName, e.Category, COUNT(*) as TestCount
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -4065,7 +4082,7 @@ app.get('/api/reports/quarterly.xlsx', (req, res) => {
     ORDER BY e.Category, e.CompanyName
   `, [start, end]);
 
-  const nonNegs = query(`
+  const nonNegs = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName as PersonName, e.CompanyName as EmployerName,
            t.FinalDrugOutcome, t.FinalBACOutcome, t.DetectedSubstances,
            nn.FollowUpAction, nn.Status
@@ -4077,7 +4094,7 @@ app.get('/api/reports/quarterly.xlsx', (req, res) => {
     ORDER BY t.TestDate
   `, [start, end]);
 
-  const pending = query(`
+  const pending = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName as PersonName, e.CompanyName as EmployerName,
            pr.Status
     FROM AODTest t
@@ -4087,7 +4104,7 @@ app.get('/api/reports/quarterly.xlsx', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter} AND pr.Status = 'Awaiting'
   `, [start, end]);
 
-  const byType = query(`
+  const byType = await queryAsync(`
     SELECT tt.Name, COUNT(*) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -4125,7 +4142,7 @@ app.get('/api/reports/quarterly.xlsx', (req, res) => {
   res.send(Buffer.from(buffer));
 });
 
-app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
+app.get('/api/reports/quarterly.template.xlsx', async (req, res) => {
   const { year, quarter, category } = req.query;
   const employerCategory = category === 'SCJV Staff' ? 'SCJV Staff' : 'Contractor';
 
@@ -4169,7 +4186,7 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
   };
 
   // Aggregate counts for a specific set of tests (by TestTypeID)
-  const aggregateCounts = (testTypeIds = []) => {
+  const aggregateCounts = async (testTypeIds = []) => {
     const typeFilter = testTypeIds.length > 0 ? `AND t.TestTypeID IN (${testTypeIds.join(',')})` : '';
 
     const baseSql = `
@@ -4182,35 +4199,35 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
     `;
 
     // Alcohol tests: use FinalBACOutcome when available (template is alcohol testing summary)
-    const alcoholTotal = queryOne(`
+    const alcoholTotal = (await queryOneAsync(`
       SELECT COUNT(*) as Count
       ${baseSql}
         AND t.FinalBACOutcome IS NOT NULL
         AND t.FinalBACOutcome != 'N/A'
-    `, [q.start, q.end, employerCategory])?.Count || 0;
+    `, [q.start, q.end, employerCategory]))?.Count || 0;
 
-    const alcoholNeg = queryOne(`
+    const alcoholNeg = (await queryOneAsync(`
       SELECT COUNT(*) as Count
       ${baseSql}
         AND t.FinalBACOutcome = 'Negative'
-    `, [q.start, q.end, employerCategory])?.Count || 0;
+    `, [q.start, q.end, employerCategory]))?.Count || 0;
 
-    const alcoholPos = queryOne(`
+    const alcoholPos = (await queryOneAsync(`
       SELECT COUNT(*) as Count
       ${baseSql}
         AND t.FinalBACOutcome = 'Positive'
-    `, [q.start, q.end, employerCategory])?.Count || 0;
+    `, [q.start, q.end, employerCategory]))?.Count || 0;
 
     // Drug tests: use OralResult as a signal a drug test was undertaken
-    const drugTotal = queryOne(`
+    const drugTotal = (await queryOneAsync(`
       SELECT COUNT(*) as Count
       ${baseSql}
         AND t.OralResult IS NOT NULL
         AND t.OralResult != 'N/A'
-    `, [q.start, q.end, employerCategory])?.Count || 0;
+    `, [q.start, q.end, employerCategory]))?.Count || 0;
 
     // Drug negative: oral negative OR confirmatory negative OR final drug outcome indicates negative
-    const drugNeg = queryOne(`
+    const drugNeg = (await queryOneAsync(`
       SELECT COUNT(*) as Count
       ${baseSql}
         AND (
@@ -4218,20 +4235,20 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
           OR t.ConfirmatoryResult = 'Negative'
           OR t.FinalDrugOutcome IN ('Negative', 'Confirmed Negative')
         )
-    `, [q.start, q.end, employerCategory])?.Count || 0;
+    `, [q.start, q.end, employerCategory]))?.Count || 0;
 
     // Drug positive: action required OR final drug outcome inconsistent/positive
-    const drugPos = queryOne(`
+    const drugPos = (await queryOneAsync(`
       SELECT COUNT(*) as Count
       ${baseSql}
         AND (
           t.TestStatus = 'Action Required'
           OR t.FinalDrugOutcome IN ('Confirmed - Inconsistent', 'Confirmed Positive')
         )
-    `, [q.start, q.end, employerCategory])?.Count || 0;
+    `, [q.start, q.end, employerCategory]))?.Count || 0;
 
     // Pending/Other: pending lab + review required + refused/invalid/cancelled + any other residual non-negative cases
-    const drugPendingOther = queryOne(`
+    const drugPendingOther = (await queryOneAsync(`
       SELECT COUNT(*) as Count
       ${baseSql}
         AND (
@@ -4247,7 +4264,7 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
             )
           )
         )
-    `, [q.start, q.end, employerCategory])?.Count || 0;
+    `, [q.start, q.end, employerCategory]))?.Count || 0;
 
     return {
       alcohol: { total: alcoholTotal, neg: alcoholNeg, pos: alcoholPos },
@@ -4255,7 +4272,7 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
     };
   };
 
-  const testTypeLookup = query('SELECT TestTypeID, Name, Code FROM TestType');
+  const testTypeLookup = await queryAsync('SELECT TestTypeID, Name, Code FROM TestType');
   const byCode = Object.fromEntries(testTypeLookup.map(t => [t.Code, t.TestTypeID]));
   const byName = Object.fromEntries(testTypeLookup.map(t => [t.Name, t.TestTypeID]));
 
@@ -4282,7 +4299,7 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
   for (const rm of rowMap) {
     const rowNum = findRowByLabel(rm.label);
     if (!rowNum) continue;
-    const counts = aggregateCounts(rm.ids);
+    const counts = await aggregateCounts(rm.ids);
 
     ws[`B${rowNum}`] = { t: 'n', v: counts.alcohol.total };
     ws[`C${rowNum}`] = { t: 'n', v: counts.alcohol.neg };
@@ -4297,7 +4314,7 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
   // Total row
   const totalRow = findRowByLabel('Total');
   if (totalRow) {
-    const counts = aggregateCounts([]);
+    const counts = await aggregateCounts([]);
     ws[`B${totalRow}`] = { t: 'n', v: counts.alcohol.total };
     ws[`C${totalRow}`] = { t: 'n', v: counts.alcohol.neg };
     ws[`D${totalRow}`] = { t: 'n', v: counts.alcohol.pos };
@@ -4308,7 +4325,7 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
   }
 
   // Distinct people involved in alcohol/drug testing (D6 and G6)
-  const distinctAlcoholPeople = queryOne(`
+  const distinctAlcoholPeople = (await queryOneAsync(`
     SELECT COUNT(DISTINCT t.PersonID) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -4317,9 +4334,9 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
       AND e.Category = ?
       AND t.FinalBACOutcome IS NOT NULL
       AND t.FinalBACOutcome != 'N/A'
-  `, [q.start, q.end, employerCategory])?.Count || 0;
+  `, [q.start, q.end, employerCategory]))?.Count || 0;
 
-  const distinctDrugPeople = queryOne(`
+  const distinctDrugPeople = (await queryOneAsync(`
     SELECT COUNT(DISTINCT t.PersonID) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -4328,7 +4345,7 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
       AND e.Category = ?
       AND t.OralResult IS NOT NULL
       AND t.OralResult != 'N/A'
-  `, [q.start, q.end, employerCategory])?.Count || 0;
+  `, [q.start, q.end, employerCategory]))?.Count || 0;
 
   ws.D6 = { t: 'n', v: distinctAlcoholPeople };
   ws.G6 = { t: 'n', v: distinctDrugPeople };
@@ -4341,33 +4358,33 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
   res.send(Buffer.from(buffer));
 });
 
-app.get('/api/reports/dashboard', (req, res) => {
+app.get('/api/reports/dashboard', async (req, res) => {
   const today = siteToday();
   const weekAgo = siteToday(-7);
   const monthAgo = siteToday(-30);
-  
-  const todayStats = queryOne(`
+
+  const todayStats = await queryOneAsync(`
     SELECT COUNT(*) as count FROM AODTest WHERE TestDate = ?
   `, [today]);
-  
-  const weekStats = queryOne(`
-    SELECT 
+
+  const weekStats = await queryOneAsync(`
+    SELECT
       COUNT(*) as total,
       SUM(CASE WHEN IsNonNegative = 1 THEN 1 ELSE 0 END) as nonNegative,
       SUM(CASE WHEN IsPending = 1 THEN 1 ELSE 0 END) as pending
     FROM AODTest WHERE TestDate >= ?
   `, [weekAgo]);
-  
-  const pendingCount = queryOne(`SELECT COUNT(*) as count FROM PendingResult WHERE Status = 'Awaiting'`);
+
+  const pendingCount = await queryOneAsync(`SELECT COUNT(*) as count FROM PendingResult WHERE Status = 'Awaiting'`);
   // Count open non-negatives as any record not yet closed (includes Open, In Review, Confirmed, Cleared)
-  const openNonNegs = queryOne(`SELECT COUNT(*) as count FROM NonNegativeRecord WHERE Status != 'Closed'`);
+  const openNonNegs = await queryOneAsync(`SELECT COUNT(*) as count FROM NonNegativeRecord WHERE Status != 'Closed'`);
   // Count both scheduled tests AND imported random list entries for today
-  const scheduledTestsToday = queryOne(`SELECT COUNT(*) as count FROM ScheduledTest WHERE ScheduledDate = ? AND Status = 'Scheduled'`, [today]);
-  const randomListToday = queryOne(`SELECT COUNT(*) as count FROM RandomTestEntry rte JOIN RandomTestList rtl ON rte.ListID = rtl.ListID WHERE rtl.ListDate = ? AND rte.Status = 'Pending'`, [today]);
+  const scheduledTestsToday = await queryOneAsync(`SELECT COUNT(*) as count FROM ScheduledTest WHERE ScheduledDate = ? AND Status = 'Scheduled'`, [today]);
+  const randomListToday = await queryOneAsync(`SELECT COUNT(*) as count FROM RandomTestEntry rte JOIN RandomTestList rtl ON rte.ListID = rtl.ListID WHERE rtl.ListDate = ? AND rte.Status = 'Pending'`, [today]);
   const scheduledToday = { count: (scheduledTestsToday?.count || 0) + (randomListToday?.count || 0) };
-  
+
   // Recent tests
-  const recentTests = query(`
+  const recentTests = await queryAsync(`
     SELECT t.TestID, t.TestNumber, t.TestDate, t.FinalBACOutcome, t.FinalDrugOutcome,
            p.FullName, tt.Name as TestTypeName
     FROM AODTest t
@@ -4375,16 +4392,16 @@ app.get('/api/reports/dashboard', (req, res) => {
     JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
     ORDER BY t.CreatedAt DESC LIMIT 10
   `);
-  
+
   // Weekly trend
-  const weeklyTrend = query(`
+  const weeklyTrend = await queryAsync(`
     SELECT TestDate, COUNT(*) as Count
     FROM AODTest
     WHERE TestDate >= ?
     GROUP BY TestDate
     ORDER BY TestDate
   `, [weekAgo]);
-  
+
   res.json({
     today: todayStats.count,
     weekTotal: weekStats.total,
@@ -4401,46 +4418,46 @@ app.get('/api/reports/dashboard', (req, res) => {
 // USER MANAGEMENT
 // ============================================
 
-app.get('/api/users', (req, res) => {
+app.get('/api/users', async (req, res) => {
   const { includeInactive, cliniciansOnly } = req.query;
   let sql = USER_SELECT + ' WHERE 1=1';
   if (!includeInactive) sql += ' AND u.IsActive = 1';
   if (cliniciansOnly)   sql += ' AND u.IsClinician = 1';
   sql += ' ORDER BY u.LastName, u.FirstName, u.FullName';
-  res.json(query(sql));
+  res.json(await queryAsync(sql));
 });
 
-app.get('/api/users/roles', (req, res) => {
-  res.json(query('SELECT * FROM Role ORDER BY RoleID'));
+app.get('/api/users/roles', async (req, res) => {
+  res.json(await queryAsync('SELECT * FROM Role ORDER BY RoleID'));
 });
 
-app.get('/api/users/:id', (req, res, next) => {
+app.get('/api/users/:id', async (req, res, next) => {
   if (req.params.id === 'roles' || req.params.id === 'me') return next();
-  const user = queryOne(USER_SELECT + ' WHERE u.UserID = ?', [req.params.id]);
+  const user = await queryOneAsync(USER_SELECT + ' WHERE u.UserID = ?', [req.params.id]);
   if (!user) return res.status(404).json({ error: 'User not found' });
   res.json(user);
 });
 
-function getPasswordMinLength() {
-  return parseInt(queryOne("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'PASSWORD_MIN_LENGTH'")?.ConfigValue || '8', 10);
+async function getPasswordMinLength() {
+  return parseInt((await queryOneAsync("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'PASSWORD_MIN_LENGTH'"))?.ConfigValue || '8', 10);
 }
 
-app.post('/api/users', (req, res) => {
+app.post('/api/users', async (req, res) => {
   const { username, password, firstName, lastName, fullName, email, uniqueId,
           roleId, isClinician, credentials, isActive } = req.body;
   if (!username) return res.status(400).json({ error: 'username is required' });
   if (!password) return res.status(400).json({ error: 'password is required' });
 
-  const minLen = getPasswordMinLength();
+  const minLen = await getPasswordMinLength();
   if (password.length < minLen) return res.status(400).json({ error: `Password must be at least ${minLen} characters` });
 
   const derivedFullName = fullName || [firstName, lastName].filter(Boolean).join(' ') || username;
 
-  const exists = queryOne('SELECT COUNT(*) as count FROM User WHERE Username = ?', [username]);
+  const exists = await queryOneAsync('SELECT COUNT(*) as count FROM User WHERE Username = ?', [username]);
   if (exists.count > 0) return res.status(400).json({ error: 'Username already exists' });
 
   const hash = bcrypt.hashSync(password, 10);
-  const result = run(`
+  const result = await runAsync(`
     INSERT INTO User (Username, PasswordHash, FullName, FirstName, LastName, Email,
                       UniqueID, RoleID, IsClinician, Credentials, IsActive)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -4448,16 +4465,16 @@ app.post('/api/users', (req, res) => {
       uniqueId || null, roleId || null, isClinician ? 1 : 0, credentials || null,
       isActive !== undefined ? (isActive ? 1 : 0) : 1]);
 
-  logAudit(null, 'CREATE', 'User', result.lastInsertRowid, `Created user: ${username}`);
+  await logAudit(null, 'CREATE', 'User', result.lastInsertRowid, `Created user: ${username}`);
   res.json({ id: result.lastInsertRowid });
 });
 
-app.put('/api/users/:id', (req, res, next) => {
+app.put('/api/users/:id', async (req, res, next) => {
   if (req.params.id === 'me') return next();
   const { firstName, lastName, fullName, email, uniqueId,
           roleId, isClinician, credentials, isActive, password } = req.body;
 
-  const existing = queryOne('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
+  const existing = await queryOneAsync('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'User not found' });
 
   const derivedFullName = fullName
@@ -4465,12 +4482,12 @@ app.put('/api/users/:id', (req, res, next) => {
     || existing.FullName;
 
   if (password) {
-    const minLen = getPasswordMinLength();
+    const minLen = await getPasswordMinLength();
     if (password.length < minLen) return res.status(400).json({ error: `Password must be at least ${minLen} characters` });
-    run('UPDATE User SET PasswordHash=? WHERE UserID=?', [bcrypt.hashSync(password, 10), req.params.id]);
+    await runAsync('UPDATE User SET PasswordHash=? WHERE UserID=?', [bcrypt.hashSync(password, 10), req.params.id]);
   }
 
-  run(`UPDATE User SET FullName=?, FirstName=?, LastName=?, Email=?, UniqueID=?,
+  await runAsync(`UPDATE User SET FullName=?, FirstName=?, LastName=?, Email=?, UniqueID=?,
        RoleID=?, IsClinician=?, Credentials=?, IsActive=? WHERE UserID=?`,
     [derivedFullName,
      firstName !== undefined ? firstName : existing.FirstName,
@@ -4483,16 +4500,16 @@ app.put('/api/users/:id', (req, res, next) => {
      isActive  !== undefined ? (isActive ? 1 : 0) : existing.IsActive,
      req.params.id]);
 
-  logAudit(null, 'UPDATE', 'User', req.params.id, `Updated user: ${existing.Username}`);
+  await logAudit(null, 'UPDATE', 'User', req.params.id, `Updated user: ${existing.Username}`);
   res.json({ message: 'User updated' });
 });
 
-app.delete('/api/users/:id', (req, res) => {
-  const existing = queryOne('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
+app.delete('/api/users/:id', async (req, res) => {
+  const existing = await queryOneAsync('SELECT * FROM User WHERE UserID = ?', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'User not found' });
   if (existing.Username === 'admin') return res.status(400).json({ error: 'Cannot delete the admin user' });
-  run('UPDATE User SET IsActive = 0 WHERE UserID = ?', [req.params.id]);
-  logAudit(null, 'DELETE', 'User', req.params.id, `Deactivated user: ${existing.Username}`);
+  await runAsync('UPDATE User SET IsActive = 0 WHERE UserID = ?', [req.params.id]);
+  await logAudit(null, 'DELETE', 'User', req.params.id, `Deactivated user: ${existing.Username}`);
   res.json({ message: 'User deactivated' });
 });
 
@@ -4500,9 +4517,9 @@ app.delete('/api/users/:id', (req, res) => {
 // AUDIT LOG
 // ============================================
 
-app.get('/api/audit', (req, res) => {
+app.get('/api/audit', async (req, res) => {
   const { limit = 100, recordType, userId } = req.query;
-  
+
   let sql = `
     SELECT a.*, u.FullName as UserName
     FROM AuditLog a
@@ -4510,26 +4527,26 @@ app.get('/api/audit', (req, res) => {
     WHERE 1=1
   `;
   const params = [];
-  
+
   if (recordType) { sql += ' AND a.RecordType = ?'; params.push(recordType); }
   if (userId) { sql += ' AND a.UserID = ?'; params.push(userId); }
-  
+
   sql += ` ORDER BY a.Timestamp DESC LIMIT ${parseInt(limit)}`;
-  
-  res.json(query(sql, params));
+
+  res.json(await queryAsync(sql, params));
 });
 
 // ============================================
 // PATIENT EVENTS ROUTES
 // ============================================
 
-app.get('/api/patient-events', (req, res) => {
+app.get('/api/patient-events', async (req, res) => {
   const { date, startDate, endDate, eventType, personId } = req.query;
-  
+
   let sql = `
-    SELECT pe.*, 
-           COALESCE(pe.PatientName, p.FullName) as PersonName, 
-           p.BadgeNumber, 
+    SELECT pe.*,
+           COALESCE(pe.PatientName, p.FullName) as PersonName,
+           p.BadgeNumber,
            COALESCE(pe.Workgroup, e.CompanyName) as EmployerName,
            c.Name as ClinicianName
     FROM PatientEvent pe
@@ -4539,34 +4556,34 @@ app.get('/api/patient-events', (req, res) => {
     WHERE 1=1
   `;
   const params = [];
-  
+
   if (date) { sql += ' AND pe.EventDate = ?'; params.push(date); }
   if (startDate) { sql += ' AND pe.EventDate >= ?'; params.push(startDate); }
   if (endDate)   { sql += ' AND pe.EventDate <= ?'; params.push(endDate); }
   if (eventType) { sql += ' AND pe.WrNwr = ?'; params.push(eventType); }
   if (personId) { sql += ' AND pe.PersonID = ?'; params.push(personId); }
-  
+
   sql += ' ORDER BY pe.EventDate DESC, pe.EventTime DESC';
-  res.json(query(sql, params));
+  res.json(await queryAsync(sql, params));
 });
 
-app.post('/api/patient-events', (req, res) => {
-  const { 
+app.post('/api/patient-events', async (req, res) => {
+  const {
     eventDate, eventTime, personId, patientName, workgroup, wrNwr,
     bodyLocation, injuryType, classification, rtwPlan, drConsult,
     referral, comment, endOfWeekTracker
   } = req.body;
-  
+
   try {
-    const result = run(`
+    const result = await runAsync(`
       INSERT INTO PatientEvent (EventDate, EventTime, PersonID, PatientName, Workgroup, WrNwr,
         BodyLocation, InjuryType, Classification, RtwPlan, DrConsult, Referral, Comment, EndOfWeekTracker, CreatedBy)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [eventDate, eventTime, personId || null, patientName || null, workgroup || null, wrNwr,
-        bodyLocation || null, injuryType || null, classification || null, rtwPlan || null, drConsult ? 1 : 0, 
+        bodyLocation || null, injuryType || null, classification || null, rtwPlan || null, drConsult ? 1 : 0,
         referral || null, comment || null, endOfWeekTracker ? 1 : 0, null]);
-    
-    logAudit(null, 'CREATE', 'PatientEvent', result.lastInsertRowid, `Created patient event: ${wrNwr}`);
+
+    await logAudit(null, 'CREATE', 'PatientEvent', result.lastInsertRowid, `Created patient event: ${wrNwr}`);
     res.json({ id: result.lastInsertRowid, message: 'Event created' });
   } catch (err) {
     logger.error('Failed to create patient event', { error: err.message });
@@ -4574,16 +4591,16 @@ app.post('/api/patient-events', (req, res) => {
   }
 });
 
-app.put('/api/patient-events/:id', (req, res) => {
+app.put('/api/patient-events/:id', async (req, res) => {
   const { eventDate, eventTime, personId, patientName, workgroup, wrNwr,
           bodyLocation, injuryType, classification, rtwPlan, drConsult,
           referral, comment, endOfWeekTracker, clinicianId } = req.body;
 
-  const existing = queryOne('SELECT * FROM PatientEvent WHERE EventID = ?', [req.params.id]);
+  const existing = await queryOneAsync('SELECT * FROM PatientEvent WHERE EventID = ?', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'Event not found' });
 
   try {
-    run(`UPDATE PatientEvent SET
+    await runAsync(`UPDATE PatientEvent SET
       EventDate=?, EventTime=?, PersonID=?, PatientName=?, Workgroup=?, WrNwr=?,
       BodyLocation=?, InjuryType=?, Classification=?, RtwPlan=?, DrConsult=?,
       Referral=?, Comment=?, EndOfWeekTracker=?, ClinicianID=?, UpdatedAt=CURRENT_TIMESTAMP
@@ -4593,19 +4610,19 @@ app.put('/api/patient-events/:id', (req, res) => {
        drConsult ? 1 : 0, referral || null, comment || null, endOfWeekTracker ? 1 : 0,
        clinicianId || null, req.params.id]);
 
-    logAudit(null, 'UPDATE', 'PatientEvent', req.params.id, `Updated patient event: ${wrNwr}`);
+    await logAudit(null, 'UPDATE', 'PatientEvent', req.params.id, `Updated patient event: ${wrNwr}`);
     res.json({ message: 'Event updated' });
   } catch (err) {
     res.status(500).json({ error: 'Failed to update event: ' + String(err) });
   }
 });
 
-app.delete('/api/patient-events/:id', (req, res) => {
-  const existing = queryOne('SELECT * FROM PatientEvent WHERE EventID = ?', [req.params.id]);
+app.delete('/api/patient-events/:id', async (req, res) => {
+  const existing = await queryOneAsync('SELECT * FROM PatientEvent WHERE EventID = ?', [req.params.id]);
   if (!existing) return res.status(404).json({ error: 'Event not found' });
   try {
-    run('DELETE FROM PatientEvent WHERE EventID = ?', [req.params.id]);
-    logAudit(null, 'DELETE', 'PatientEvent', req.params.id, 'Deleted patient event');
+    await runAsync('DELETE FROM PatientEvent WHERE EventID = ?', [req.params.id]);
+    await logAudit(null, 'DELETE', 'PatientEvent', req.params.id, 'Deleted patient event');
     res.json({ message: 'Event deleted' });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete event: ' + String(err) });
@@ -4613,32 +4630,32 @@ app.delete('/api/patient-events/:id', (req, res) => {
 });
 
 // ÔöÇÔöÇ Referral Options ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
-app.get('/api/referral-options', (req, res) => {
-  try { res.json(query(`SELECT * FROM ReferralOption WHERE IsActive = 1 ORDER BY SortOrder, Name`)); }
+app.get('/api/referral-options', async (req, res) => {
+  try { res.json(await queryAsync(`SELECT * FROM ReferralOption WHERE IsActive = 1 ORDER BY SortOrder, Name`)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/referral-options', (req, res) => {
+app.post('/api/referral-options', async (req, res) => {
   const { name, sortOrder } = req.body;
   if (!name) return res.status(400).json({ error: 'Name required' });
   try {
-    const r = run(`INSERT INTO ReferralOption (Name, SortOrder) VALUES (?, ?)`, [name, sortOrder ?? 0]);
+    const r = await runAsync(`INSERT INTO ReferralOption (Name, SortOrder) VALUES (?, ?)`, [name, sortOrder ?? 0]);
     res.json({ id: r.lastInsertRowid, message: 'Created' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.put('/api/referral-options/:id', (req, res) => {
+app.put('/api/referral-options/:id', async (req, res) => {
   const { name, sortOrder, isActive } = req.body;
   if (!name) return res.status(400).json({ error: 'Name required' });
   try {
-    run(`UPDATE ReferralOption SET Name=?, SortOrder=?, IsActive=? WHERE OptionID=?`,
+    await runAsync(`UPDATE ReferralOption SET Name=?, SortOrder=?, IsActive=? WHERE OptionID=?`,
       [name, sortOrder ?? 0, isActive !== false ? 1 : 0, req.params.id]);
     res.json({ message: 'Updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.delete('/api/referral-options/:id', (req, res) => {
-  try { run(`DELETE FROM ReferralOption WHERE OptionID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
+app.delete('/api/referral-options/:id', async (req, res) => {
+  try { await runAsync(`DELETE FROM ReferralOption WHERE OptionID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4646,7 +4663,7 @@ app.delete('/api/referral-options/:id', (req, res) => {
 // TRAINING TRACKER ROUTES
 // ============================================
 
-app.get('/api/training', (req, res) => {
+app.get('/api/training', async (req, res) => {
   const { trainerId, type, startDate, endDate } = req.query;
   let sql = `
     SELECT tr.*, t.Name as TrainerName,
@@ -4668,20 +4685,20 @@ app.get('/api/training', (req, res) => {
   if (endDate)   { sql += ' AND tr.TrainingDate <= ?'; params.push(endDate); }
   sql += ' ORDER BY tr.TrainingDate DESC';
   try {
-    res.json(query(sql, params));
+    res.json(await queryAsync(sql, params));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/training', (req, res) => {
+app.post('/api/training', async (req, res) => {
   const { trainingDate, trainingType, title, category, hours, expiryDate, passed, notes,
           competencyUnit, secondaryUnit, trainingPackage, cpdType, disciplines,
           interactive, clinicalVsNonClinical, trainerVerification, learningOutcome, trainerId,
           attendeeIds, durationMinutes } = req.body;
   if (!trainingDate) return res.status(400).json({ error: 'trainingDate required' });
   try {
-    const result = run(`
+    const result = await runAsync(`
       INSERT INTO TrainingRecord (TrainingDate, TrainingType, Title, Category, Hours, DurationMinutes, ExpiryDate, Passed, Notes,
         CompetencyUnit, SecondaryUnit, TrainingPackage, CPDType, Disciplines, Interactive, ClinicalVsNonClinical, TrainerVerification, LearningOutcome, TrainerID)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -4693,23 +4710,23 @@ app.post('/api/training', (req, res) => {
     const trainingId = result.lastInsertRowid;
     if (Array.isArray(attendeeIds)) {
       for (const aid of attendeeIds) {
-        try { run(`INSERT OR IGNORE INTO TrainingAttendee (TrainingID, TrainerID) VALUES (?, ?)`, [trainingId, aid]); } catch {}
+        try { await runAsync(`INSERT OR IGNORE INTO TrainingAttendee (TrainingID, TrainerID) VALUES (?, ?)`, [trainingId, aid]); } catch {}
       }
     }
-    logAudit(null, 'CREATE', 'TrainingRecord', trainingId, `Training: ${competencyUnit || title}`);
+    await logAudit(null, 'CREATE', 'TrainingRecord', trainingId, `Training: ${competencyUnit || title}`);
     res.json({ id: trainingId, message: 'Training record created' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.put('/api/training/:id', (req, res) => {
+app.put('/api/training/:id', async (req, res) => {
   const { trainingDate, trainingType, title, category, hours, expiryDate, passed, notes,
           competencyUnit, secondaryUnit, trainingPackage, cpdType, disciplines,
           interactive, clinicalVsNonClinical, trainerVerification, learningOutcome, trainerId,
           attendeeIds, durationMinutes } = req.body;
   try {
-    run(`UPDATE TrainingRecord SET TrainingDate=?, TrainingType=?, Title=?,
+    await runAsync(`UPDATE TrainingRecord SET TrainingDate=?, TrainingType=?, Title=?,
          Category=?, Hours=?, DurationMinutes=?, ExpiryDate=?, Passed=?, Notes=?,
          CompetencyUnit=?, SecondaryUnit=?, TrainingPackage=?, CPDType=?, Disciplines=?,
          Interactive=?, ClinicalVsNonClinical=?, TrainerVerification=?, LearningOutcome=?, TrainerID=?
@@ -4720,64 +4737,64 @@ app.put('/api/training/:id', (req, res) => {
        disciplines || null, interactive || null, clinicalVsNonClinical || null,
        trainerVerification ? 1 : 0, learningOutcome || null, trainerId || null, req.params.id]);
     if (Array.isArray(attendeeIds)) {
-      run(`DELETE FROM TrainingAttendee WHERE TrainingID = ?`, [req.params.id]);
+      await runAsync(`DELETE FROM TrainingAttendee WHERE TrainingID = ?`, [req.params.id]);
       for (const aid of attendeeIds) {
-        try { run(`INSERT OR IGNORE INTO TrainingAttendee (TrainingID, TrainerID) VALUES (?, ?)`, [req.params.id, aid]); } catch {}
+        try { await runAsync(`INSERT OR IGNORE INTO TrainingAttendee (TrainingID, TrainerID) VALUES (?, ?)`, [req.params.id, aid]); } catch {}
       }
     }
-    logAudit(null, 'UPDATE', 'TrainingRecord', req.params.id, `Updated training: ${competencyUnit || title}`);
+    await logAudit(null, 'UPDATE', 'TrainingRecord', req.params.id, `Updated training: ${competencyUnit || title}`);
     res.json({ message: 'Updated' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.delete('/api/training/:id', (req, res) => {
+app.delete('/api/training/:id', async (req, res) => {
   try {
-    run('DELETE FROM TrainingAttendee WHERE TrainingID = ?', [req.params.id]);
-    run('DELETE FROM TrainingRecord WHERE TrainingID = ?', [req.params.id]);
+    await runAsync('DELETE FROM TrainingAttendee WHERE TrainingID = ?', [req.params.id]);
+    await runAsync('DELETE FROM TrainingRecord WHERE TrainingID = ?', [req.params.id]);
     res.json({ message: 'Deleted' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/training/:id/attendees', (req, res) => {
+app.get('/api/training/:id/attendees', async (req, res) => {
   try {
-    res.json(query(`SELECT ta.*, t.Name, t.Qualifications, t.IsTrainer
+    res.json(await queryAsync(`SELECT ta.*, t.Name, t.Qualifications, t.IsTrainer
       FROM TrainingAttendee ta JOIN Trainer t ON ta.TrainerID = t.TrainerID
       WHERE ta.TrainingID = ?`, [req.params.id]));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/training/:id/attendees', (req, res) => {
+app.post('/api/training/:id/attendees', async (req, res) => {
   const { trainerId } = req.body;
   if (!trainerId) return res.status(400).json({ error: 'trainerId required' });
   try {
-    run(`INSERT OR IGNORE INTO TrainingAttendee (TrainingID, TrainerID) VALUES (?, ?)`, [req.params.id, trainerId]);
+    await runAsync(`INSERT OR IGNORE INTO TrainingAttendee (TrainingID, TrainerID) VALUES (?, ?)`, [req.params.id, trainerId]);
     res.json({ message: 'Attendee added' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.delete('/api/training/:id/attendees/:aid', (req, res) => {
+app.delete('/api/training/:id/attendees/:aid', async (req, res) => {
   try {
-    run(`DELETE FROM TrainingAttendee WHERE TrainingID = ? AND AttendeeID = ?`, [req.params.id, req.params.aid]);
+    await runAsync(`DELETE FROM TrainingAttendee WHERE TrainingID = ? AND AttendeeID = ?`, [req.params.id, req.params.aid]);
     res.json({ message: 'Removed' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.get('/api/training/summary', (req, res) => {
+app.get('/api/training/summary', async (req, res) => {
   try {
-    const totalHours = queryOne("SELECT COALESCE(SUM(Hours),0) as h FROM TrainingRecord WHERE TrainingType = 'CPD'")?.h || 0;
-    const expiringSoon = query(`SELECT tr.*, t.Name as TrainerName FROM TrainingRecord tr
+    const totalHours = (await queryOneAsync("SELECT COALESCE(SUM(Hours),0) as h FROM TrainingRecord WHERE TrainingType = 'CPD'"))?.h || 0;
+    const expiringSoon = await queryAsync(`SELECT tr.*, t.Name as TrainerName FROM TrainingRecord tr
       LEFT JOIN Trainer t ON tr.TrainerID = t.TrainerID
       WHERE tr.ExpiryDate IS NOT NULL AND tr.ExpiryDate BETWEEN date('now') AND date('now','+60 days')
       ORDER BY tr.ExpiryDate`);
-    const overdue = query(`SELECT tr.*, t.Name as TrainerName FROM TrainingRecord tr
+    const overdue = await queryAsync(`SELECT tr.*, t.Name as TrainerName FROM TrainingRecord tr
       LEFT JOIN Trainer t ON tr.TrainerID = t.TrainerID
       WHERE tr.ExpiryDate IS NOT NULL AND tr.ExpiryDate < date('now')
       ORDER BY tr.ExpiryDate`);
-    const byType = query(`SELECT TrainingType, COUNT(*) as Count, COALESCE(SUM(Hours),0) as Hours
+    const byType = await queryAsync(`SELECT TrainingType, COUNT(*) as Count, COALESCE(SUM(Hours),0) as Hours
       FROM TrainingRecord GROUP BY TrainingType`);
     res.json({ totalCPDHours: totalHours, expiringSoon, overdue, byType });
   } catch (err) {
@@ -4790,9 +4807,9 @@ app.get('/api/training/summary', (req, res) => {
 // ============================================
 
 // Training duplicate detection and cleanup
-app.get('/api/training/duplicates', (req, res) => {
+app.get('/api/training/duplicates', async (req, res) => {
   try {
-    const dupes = query(`
+    const dupes = await queryAsync(`
       SELECT TrainingDate, Title, TrainerID, COUNT(*) as cnt,
              GROUP_CONCAT(TrainingID) as ids
       FROM TrainingRecord
@@ -4804,9 +4821,9 @@ app.get('/api/training/duplicates', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/training/cleanup-duplicates', (req, res) => {
+app.post('/api/training/cleanup-duplicates', async (req, res) => {
   try {
-    const dupes = query(`
+    const dupes = await queryAsync(`
       SELECT TrainingDate, Title, TrainerID, GROUP_CONCAT(TrainingID) as ids
       FROM TrainingRecord
       GROUP BY TrainingDate, Title, TrainerID
@@ -4817,144 +4834,144 @@ app.post('/api/training/cleanup-duplicates', (req, res) => {
       const ids = d.ids.split(',').map(Number);
       const keep = ids[0]; // keep the first, delete the rest
       for (let i = 1; i < ids.length; i++) {
-        run('DELETE FROM TrainingAttendee WHERE TrainingID = ?', [ids[i]]);
-        run('DELETE FROM TrainingRecord WHERE TrainingID = ?', [ids[i]]);
+        await runAsync('DELETE FROM TrainingAttendee WHERE TrainingID = ?', [ids[i]]);
+        await runAsync('DELETE FROM TrainingRecord WHERE TrainingID = ?', [ids[i]]);
         removed++;
       }
     }
-    logAudit(null, 'CLEANUP', 'TrainingRecord', null, `Removed ${removed} duplicate training records`);
+    await logAudit(null, 'CLEANUP', 'TrainingRecord', null, `Removed ${removed} duplicate training records`);
     res.json({ removed, duplicateGroups: dupes.length });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Training Units
-app.get('/api/training-units', (req, res) => {
-  try { res.json(query(`SELECT * FROM TrainingUnit ORDER BY TrainingPackage, Name`)); }
+app.get('/api/training-units', async (req, res) => {
+  try { res.json(await queryAsync(`SELECT * FROM TrainingUnit ORDER BY TrainingPackage, Name`)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.post('/api/training-units', (req, res) => {
+app.post('/api/training-units', async (req, res) => {
   const { code, name, trainingPackage, category } = req.body;
   if (!name || !trainingPackage) return res.status(400).json({ error: 'Name and package required' });
   try {
-    const existing = queryOne(`SELECT TrainingUnitID FROM TrainingUnit WHERE LOWER(Name)=LOWER(?) AND TrainingPackage=?`, [name, trainingPackage]);
+    const existing = await queryOneAsync(`SELECT TrainingUnitID FROM TrainingUnit WHERE LOWER(Name)=LOWER(?) AND TrainingPackage=?`, [name, trainingPackage]);
     if (existing) return res.status(409).json({ error: 'A unit with this name already exists in that package', existingId: existing.TrainingUnitID });
-    const r = run(`INSERT INTO TrainingUnit (Code, Name, TrainingPackage, Category) VALUES (?, ?, ?, ?)`,
+    const r = await runAsync(`INSERT INTO TrainingUnit (Code, Name, TrainingPackage, Category) VALUES (?, ?, ?, ?)`,
       [code || '', name, trainingPackage, category || null]);
     res.json({ id: r.lastInsertRowid, message: 'Created' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.put('/api/training-units/:id', (req, res) => {
+app.put('/api/training-units/:id', async (req, res) => {
   const { code, name, trainingPackage, category, isActive } = req.body;
   try {
-    const conflict = queryOne(`SELECT TrainingUnitID FROM TrainingUnit WHERE LOWER(Name)=LOWER(?) AND TrainingPackage=? AND TrainingUnitID!=?`, [name, trainingPackage, req.params.id]);
+    const conflict = await queryOneAsync(`SELECT TrainingUnitID FROM TrainingUnit WHERE LOWER(Name)=LOWER(?) AND TrainingPackage=? AND TrainingUnitID!=?`, [name, trainingPackage, req.params.id]);
     if (conflict) return res.status(409).json({ error: 'Another unit with this name already exists in that package' });
-    run(`UPDATE TrainingUnit SET Code=?, Name=?, TrainingPackage=?, Category=?, IsActive=? WHERE TrainingUnitID=?`,
+    await runAsync(`UPDATE TrainingUnit SET Code=?, Name=?, TrainingPackage=?, Category=?, IsActive=? WHERE TrainingUnitID=?`,
       [code || '', name, trainingPackage, category || null, isActive !== false ? 1 : 0, req.params.id]);
     res.json({ message: 'Updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.delete('/api/training-units/:id', (req, res) => {
-  try { run(`DELETE FROM TrainingUnit WHERE TrainingUnitID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
+app.delete('/api/training-units/:id', async (req, res) => {
+  try { await runAsync(`DELETE FROM TrainingUnit WHERE TrainingUnitID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Trainers
-app.get('/api/trainers', (req, res) => {
-  try { res.json(query(`SELECT * FROM Trainer ORDER BY Name`)); }
+app.get('/api/trainers', async (req, res) => {
+  try { res.json(await queryAsync(`SELECT * FROM Trainer ORDER BY Name`)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.post('/api/trainers', (req, res) => {
+app.post('/api/trainers', async (req, res) => {
   const { name, qualifications, email, phone, isTrainer } = req.body;
   if (!name) return res.status(400).json({ error: 'Name required' });
   try {
-    const r = run(`INSERT INTO Trainer (Name, Qualifications, Email, Phone, IsTrainer) VALUES (?, ?, ?, ?, ?)`,
+    const r = await runAsync(`INSERT INTO Trainer (Name, Qualifications, Email, Phone, IsTrainer) VALUES (?, ?, ?, ?, ?)`,
       [name, qualifications || null, email || null, phone || null, isTrainer ? 1 : 0]);
     res.json({ id: r.lastInsertRowid, message: 'Created' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.put('/api/trainers/:id', (req, res) => {
+app.put('/api/trainers/:id', async (req, res) => {
   const { name, qualifications, email, phone, isActive, isTrainer } = req.body;
   try {
-    run(`UPDATE Trainer SET Name=?, Qualifications=?, Email=?, Phone=?, IsTrainer=?, IsActive=? WHERE TrainerID=?`,
+    await runAsync(`UPDATE Trainer SET Name=?, Qualifications=?, Email=?, Phone=?, IsTrainer=?, IsActive=? WHERE TrainerID=?`,
       [name, qualifications || null, email || null, phone || null, isTrainer ? 1 : 0, isActive !== false ? 1 : 0, req.params.id]);
     res.json({ message: 'Updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.delete('/api/trainers/:id', (req, res) => {
-  try { run(`DELETE FROM Trainer WHERE TrainerID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
+app.delete('/api/trainers/:id', async (req, res) => {
+  try { await runAsync(`DELETE FROM Trainer WHERE TrainerID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // CPD Types
-app.get('/api/cpd-types', (req, res) => {
-  try { res.json(query(`SELECT * FROM CPDType WHERE IsActive=1 ORDER BY Name`)); }
+app.get('/api/cpd-types', async (req, res) => {
+  try { res.json(await queryAsync(`SELECT * FROM CPDType WHERE IsActive=1 ORDER BY Name`)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.post('/api/cpd-types', (req, res) => {
+app.post('/api/cpd-types', async (req, res) => {
   const { name } = req.body;
   if (!name) return res.status(400).json({ error: 'Name required' });
   try {
-    const r = run(`INSERT INTO CPDType (Name) VALUES (?)`, [name]);
+    const r = await runAsync(`INSERT INTO CPDType (Name) VALUES (?)`, [name]);
     res.json({ id: r.lastInsertRowid, message: 'Created' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.put('/api/cpd-types/:id', (req, res) => {
+app.put('/api/cpd-types/:id', async (req, res) => {
   const { name, isActive } = req.body;
   try {
-    run(`UPDATE CPDType SET Name=?, IsActive=? WHERE CPDTypeID=?`,
+    await runAsync(`UPDATE CPDType SET Name=?, IsActive=? WHERE CPDTypeID=?`,
       [name, isActive !== false ? 1 : 0, req.params.id]);
     res.json({ message: 'Updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.delete('/api/cpd-types/:id', (req, res) => {
-  try { run(`DELETE FROM CPDType WHERE CPDTypeID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
+app.delete('/api/cpd-types/:id', async (req, res) => {
+  try { await runAsync(`DELETE FROM CPDType WHERE CPDTypeID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ============================================
 // ESO CERTIFICATE UNITS (CRUD)
 // ============================================
-app.get('/api/eso-cert-units', (req, res) => {
-  try { res.json(query(`SELECT * FROM ESOCertUnit ORDER BY SortOrder, Name`)); }
+app.get('/api/eso-cert-units', async (req, res) => {
+  try { res.json(await queryAsync(`SELECT * FROM ESOCertUnit ORDER BY SortOrder, Name`)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.post('/api/eso-cert-units', (req, res) => {
+app.post('/api/eso-cert-units', async (req, res) => {
   const { name, displayName, groupName, sortOrder } = req.body;
   if (!name) return res.status(400).json({ error: 'Name required' });
   try {
-    const r = run(`INSERT INTO ESOCertUnit (Name, DisplayName, GroupName, SortOrder) VALUES (?, ?, ?, ?)`,
+    const r = await runAsync(`INSERT INTO ESOCertUnit (Name, DisplayName, GroupName, SortOrder) VALUES (?, ?, ?, ?)`,
       [name, displayName || null, groupName || 'Standard', sortOrder || 0]);
     res.json({ id: r.lastInsertRowid, message: 'Created' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.put('/api/eso-cert-units/:id', (req, res) => {
+app.put('/api/eso-cert-units/:id', async (req, res) => {
   const { name, displayName, groupName, sortOrder, isActive } = req.body;
   try {
-    run(`UPDATE ESOCertUnit SET Name=?, DisplayName=?, GroupName=?, SortOrder=?, IsActive=? WHERE UnitID=?`,
+    await runAsync(`UPDATE ESOCertUnit SET Name=?, DisplayName=?, GroupName=?, SortOrder=?, IsActive=? WHERE UnitID=?`,
       [name, displayName || null, groupName || 'Standard', sortOrder || 0, isActive !== false ? 1 : 0, req.params.id]);
     res.json({ message: 'Updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.delete('/api/eso-cert-units/:id', (req, res) => {
-  try { run(`DELETE FROM ESOCertUnit WHERE UnitID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
+app.delete('/api/eso-cert-units/:id', async (req, res) => {
+  try { await runAsync(`DELETE FROM ESOCertUnit WHERE UnitID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ============================================
 // ESO CERTIFICATE REPORT
 // ============================================
-app.get('/api/reports/eso-certificate', (req, res) => {
+app.get('/api/reports/eso-certificate', async (req, res) => {
   const { clinicianId, startDate, endDate } = req.query;
   if (!clinicianId || !startDate || !endDate) {
     return res.status(400).json({ error: 'clinicianId, startDate and endDate are required' });
   }
 
-  const clinician = queryOne(`SELECT * FROM Clinician WHERE ClinicianID = ?`, [clinicianId]);
+  const clinician = await queryOneAsync(`SELECT * FROM Clinician WHERE ClinicianID = ?`, [clinicianId]);
   if (!clinician) return res.status(404).json({ error: 'Clinician not found' });
 
-  const esoUnits = query(`SELECT * FROM ESOCertUnit WHERE IsActive = 1 ORDER BY SortOrder, Name`);
+  const esoUnits = await queryAsync(`SELECT * FROM ESOCertUnit WHERE IsActive = 1 ORDER BY SortOrder, Name`);
 
-  const sessions = query(`
+  const sessions = await queryAsync(`
     SELECT tr.TrainingID, tr.TrainingDate, tr.Hours, tr.CompetencyUnit, tr.SecondaryUnit,
            tr.Disciplines, tr.Title, t.Name as TrainerName
     FROM TrainingRecord tr
@@ -5001,10 +5018,10 @@ app.get('/api/reports/eso-certificate', (req, res) => {
   res.json({ clinician, period: { startDate, endDate }, units, totalHours });
 });
 
-app.get('/api/reports/weekly-events', (req, res) => {
+app.get('/api/reports/weekly-events', async (req, res) => {
   const { startDate, endDate } = req.query;
-  
-  const events = query(`
+
+  const events = await queryAsync(`
     SELECT pe.*, COALESCE(pe.PatientName, p.FullName) as PersonName, e.CompanyName as EmployerName
     FROM PatientEvent pe
     LEFT JOIN Person p ON pe.PersonID = p.PersonID
@@ -5012,22 +5029,22 @@ app.get('/api/reports/weekly-events', (req, res) => {
     WHERE pe.EventDate BETWEEN ? AND ?
     ORDER BY pe.EventDate, pe.EventTime
   `, [startDate, endDate]);
-  
-  const byType = query(`
+
+  const byType = await queryAsync(`
     SELECT WrNwr as EventType, COUNT(*) as Count
     FROM PatientEvent
     WHERE EventDate BETWEEN ? AND ?
     GROUP BY WrNwr
     ORDER BY Count DESC
   `, [startDate, endDate]);
-  
-  const byOutcome = query(`
+
+  const byOutcome = await queryAsync(`
     SELECT Classification as Outcome, COUNT(*) as Count
     FROM PatientEvent
     WHERE EventDate BETWEEN ? AND ? AND Classification IS NOT NULL
     GROUP BY Classification
   `, [startDate, endDate]);
-  
+
   res.json({
     period: { startDate, endDate },
     totalEvents: events.length,
@@ -5038,7 +5055,7 @@ app.get('/api/reports/weekly-events', (req, res) => {
 });
 
 
-app.get('/api/reports/quarterly', (req, res) => {
+app.get('/api/reports/quarterly', async (req, res) => {
   const { year, quarter, employers } = req.query;
 
   const quarters = {
@@ -5050,9 +5067,9 @@ app.get('/api/reports/quarterly', (req, res) => {
   const range = quarters[parseInt(quarter)] || quarters[1];
   const { start: startDate, end: endDate } = range;
 
-  const { filter: employerFilter } = buildEmployerFilter(employers);
+  const { filter: employerFilter } = await buildEmployerFilter(employers);
 
-  const byType = query(`
+  const byType = await queryAsync(`
     SELECT tt.Name, tt.Code, COUNT(*) as Count
     FROM AODTest t JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
     JOIN Person p ON t.PersonID = p.PersonID
@@ -5060,7 +5077,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     GROUP BY tt.TestTypeID
   `, [startDate, endDate]);
 
-  const totals = query(`
+  const totals = await queryAsync(`
     SELECT COUNT(*) as TotalTests,
       SUM(CASE WHEN t.IsNonNegative = 1 THEN 1 ELSE 0 END) as NonNegativeCount,
       SUM(CASE WHEN t.FinalBACOutcome = 'Positive' THEN 1 ELSE 0 END) as PositiveBACCount,
@@ -5069,13 +5086,13 @@ app.get('/api/reports/quarterly', (req, res) => {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
 
-  const dnaType = queryOne('SELECT TestTypeID FROM TestType WHERE Code = ?', ['DNA']);
-  const dnaCount = queryOne(`
+  const dnaType = await queryOneAsync('SELECT TestTypeID FROM TestType WHERE Code = ?', ['DNA']);
+  const dnaCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestTypeID = ? AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [dnaType?.TestTypeID, startDate, endDate]);
 
-  const byWorkerType = query(`
+  const byWorkerType = await queryAsync(`
     SELECT wt.Name, COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     LEFT JOIN WorkerType wt ON p.WorkerTypeID = wt.WorkerTypeID
@@ -5083,7 +5100,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     GROUP BY wt.WorkerTypeID
   `, [startDate, endDate]);
 
-  const byEmployerCategory = query(`
+  const byEmployerCategory = await queryAsync(`
     SELECT e.Category, COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     LEFT JOIN Employer e ON p.EmployerID = e.EmployerID
@@ -5091,24 +5108,24 @@ app.get('/api/reports/quarterly', (req, res) => {
     GROUP BY e.Category
   `, [startDate, endDate]);
 
-  const rftCount = queryOne(`
+  const rftCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.RFT = 1 AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
 
-  const pendingLabCount = queryOne(`
+  const pendingLabCount = await queryOneAsync(`
     SELECT COUNT(*) as Count FROM AODTest t JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestStatus = 'Pending Lab' AND t.TestDate BETWEEN ? AND ? ${employerFilter}
   `, [startDate, endDate]);
 
-  const drugOutcomes = query(`
+  const drugOutcomes = await queryAsync(`
     SELECT t.FinalDrugOutcome as Outcome, COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter} AND t.FinalDrugOutcome IS NOT NULL
     GROUP BY t.FinalDrugOutcome
   `, [startDate, endDate]);
 
-  const alcoholOutcomes = query(`
+  const alcoholOutcomes = await queryAsync(`
     SELECT t.FinalBACOutcome as Outcome, COUNT(*) as Count FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter} AND t.FinalBACOutcome IS NOT NULL
@@ -5130,8 +5147,8 @@ app.get('/api/reports/quarterly.template.xlsx', (req, res) => {
   res.json({ message: 'Quarterly template not configured' });
 });
 
-function generateDailyActivityReport(startDate, endDate, employerFilter) {
-  const totalTests = query(`
+async function generateDailyActivityReport(startDate, endDate, employerFilter) {
+  const totalTests = (await queryAsync(`
     SELECT COUNT(*) as Total,
            SUM(CASE WHEN tt.Code = 'Random' THEN 1 ELSE 0 END) as Random,
            SUM(CASE WHEN tt.Code = 'Pre-Employment' THEN 1 ELSE 0 END) as PreEmployment,
@@ -5146,9 +5163,9 @@ function generateDailyActivityReport(startDate, endDate, employerFilter) {
     LEFT JOIN Employer e ON p.EmployerID = e.EmployerID
     LEFT JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
-  `, [startDate, endDate])[0];
-  
-  const byDate = query(`
+  `, [startDate, endDate]))[0];
+
+  const byDate = await queryAsync(`
     SELECT t.TestDate, COUNT(*) as Count,
            SUM(CASE WHEN t.TestStatus = 'DNA' THEN 1 ELSE 0 END) as DNA
     FROM AODTest t
@@ -5157,7 +5174,7 @@ function generateDailyActivityReport(startDate, endDate, employerFilter) {
     GROUP BY t.TestDate
     ORDER BY t.TestDate
   `, [startDate, endDate]);
-  
+
   return {
     summary: {
       totalTests: totalTests.Total,
@@ -5174,9 +5191,9 @@ function generateDailyActivityReport(startDate, endDate, employerFilter) {
   };
 }
 
-function generateNonNegativeSummary(startDate, endDate, employerFilter) {
-  const summary = query(`
-    SELECT 
+async function generateNonNegativeSummary(startDate, endDate, employerFilter) {
+  const summary = (await queryAsync(`
+    SELECT
       SUM(CASE WHEN t.OralResult = 'Non-Negative' THEN 1 ELSE 0 END) as DrugNonNegative,
       SUM(CASE WHEN t.BACInitialValue > 0 OR t.BACFinalValue > 0 THEN 1 ELSE 0 END) as AlcoholPositive,
       SUM(CASE WHEN t.IsPending = 1 THEN 1 ELSE 0 END) as PendingLab,
@@ -5184,9 +5201,9 @@ function generateNonNegativeSummary(startDate, endDate, employerFilter) {
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
-  `, [startDate, endDate])[0];
-  
-  const details = query(`
+  `, [startDate, endDate]))[0];
+
+  const details = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName, e.CompanyName,
            t.OralResult, t.BACInitialValue, t.BACFinalValue, t.TestStatus
     FROM AODTest t
@@ -5196,34 +5213,34 @@ function generateNonNegativeSummary(startDate, endDate, employerFilter) {
       AND (t.OralResult = 'Non-Negative' OR t.BACInitialValue > 0 OR t.BACFinalValue > 0)
     ORDER BY t.TestDate DESC
   `, [startDate, endDate]);
-  
+
   return { summary, details };
 }
 
-function generateTestingComplianceReport(startDate, endDate, employerFilter) {
-  const scheduled = query(`
+async function generateTestingComplianceReport(startDate, endDate, employerFilter) {
+  const scheduled = (await queryAsync(`
     SELECT COUNT(*) as Scheduled
     FROM RandomTestEntry rte
     JOIN RandomTestList rtl ON rte.ListID = rtl.ListID
     WHERE rtl.ListDate BETWEEN ? AND ?
-  `, [startDate, endDate])[0]?.Scheduled || 0;
-  
-  const completed = query(`
+  `, [startDate, endDate]))[0]?.Scheduled || 0;
+
+  const completed = (await queryAsync(`
     SELECT COUNT(*) as Completed
     FROM RandomTestEntry rte
     JOIN RandomTestList rtl ON rte.ListID = rtl.ListID
     WHERE rtl.ListDate BETWEEN ? AND ? AND rte.Status = 'Tested'
-  `, [startDate, endDate])[0]?.Completed || 0;
-  
-  const dnaCount = query(`
+  `, [startDate, endDate]))[0]?.Completed || 0;
+
+  const dnaCount = (await queryAsync(`
     SELECT COUNT(*) as DNA
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? AND t.TestStatus = 'DNA' ${employerFilter}
-  `, [startDate, endDate])[0]?.DNA || 0;
-  
+  `, [startDate, endDate]))[0]?.DNA || 0;
+
   const complianceRate = scheduled > 0 ? ((completed / scheduled) * 100).toFixed(1) : 0;
-  
+
   return {
     summary: {
       scheduled,
@@ -5235,8 +5252,8 @@ function generateTestingComplianceReport(startDate, endDate, employerFilter) {
   };
 }
 
-function generateRFTRegister(startDate, endDate, employerFilter) {
-  const rftCases = query(`
+async function generateRFTRegister(startDate, endDate, employerFilter) {
+  const rftCases = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, t.TestTime, p.FullName, e.CompanyName,
            t.OralResult, t.LabReference as LabSampleID, t.LabSentDate,
            t.ConfirmatoryResult, t.TestStatus
@@ -5247,7 +5264,7 @@ function generateRFTRegister(startDate, endDate, employerFilter) {
       AND t.OralResult = 'Non-Negative'
     ORDER BY t.TestDate DESC
   `, [startDate, endDate]);
-  
+
   return {
     columns: [
       { key: 'TestNumber', label: 'Test #' },
@@ -5264,11 +5281,11 @@ function generateRFTRegister(startDate, endDate, employerFilter) {
   };
 }
 
-function generateLabReconciliation(startDate, endDate, employerFilter) {
-  const cases = query(`
+async function generateLabReconciliation(startDate, endDate, employerFilter) {
+  const cases = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName, e.CompanyName,
            t.OralResult, t.ConfirmatoryResult, t.MedicationReviewStatus as MedicationReview,
-           CASE 
+           CASE
              WHEN t.OralResult = 'Non-Negative' AND t.ConfirmatoryResult = 'Negative' THEN 'False Positive'
              WHEN t.OralResult = 'Non-Negative' AND t.ConfirmatoryResult = 'Substance Confirmed' AND t.MedicationReviewStatus = 'Consistent' THEN 'Consistent'
              WHEN t.OralResult = 'Non-Negative' AND t.ConfirmatoryResult = 'Substance Confirmed' AND t.MedicationReviewStatus = 'Inconsistent' THEN 'Inconsistent'
@@ -5281,7 +5298,7 @@ function generateLabReconciliation(startDate, endDate, employerFilter) {
       AND t.OralResult = 'Non-Negative'
     ORDER BY t.TestDate DESC
   `, [startDate, endDate]);
-  
+
   return {
     columns: [
       { key: 'TestNumber', label: 'Test #' },
@@ -5297,8 +5314,8 @@ function generateLabReconciliation(startDate, endDate, employerFilter) {
   };
 }
 
-function generatePendingResultsReport(startDate, endDate, employerFilter) {
-  const pending = query(`
+async function generatePendingResultsReport(startDate, endDate, employerFilter) {
+  const pending = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName, e.CompanyName,
            t.OralResult, t.LabSentDate,
            CAST(julianday('now') - julianday(t.LabSentDate) AS INTEGER) as DaysPending
@@ -5308,7 +5325,7 @@ function generatePendingResultsReport(startDate, endDate, employerFilter) {
     WHERE t.IsPending = 1 ${employerFilter}
     ORDER BY t.LabSentDate ASC
   `, []);
-  
+
   return {
     columns: [
       { key: 'TestNumber', label: 'Test #' },
@@ -5323,16 +5340,16 @@ function generatePendingResultsReport(startDate, endDate, employerFilter) {
   };
 }
 
-function generateComplianceDashboard(startDate, endDate, employerFilter) {
-  const totalWorkforce = query(`SELECT COUNT(*) as Count FROM Person WHERE IsActive = 1`)[0]?.Count || 0;
-  const testedCount = query(`
+async function generateComplianceDashboard(startDate, endDate, employerFilter) {
+  const totalWorkforce = (await queryAsync(`SELECT COUNT(*) as Count FROM Person WHERE IsActive = 1`))[0]?.Count || 0;
+  const testedCount = (await queryAsync(`
     SELECT COUNT(DISTINCT t.PersonID) as Count
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
-  `, [startDate, endDate])[0]?.Count || 0;
-  
-  const byCategory = query(`
+  `, [startDate, endDate]))[0]?.Count || 0;
+
+  const byCategory = await queryAsync(`
     SELECT e.Category, COUNT(DISTINCT t.PersonID) as Tested,
            (SELECT COUNT(*) FROM Person p2 JOIN Employer e2 ON p2.EmployerID = e2.EmployerID WHERE e2.Category = e.Category AND p2.IsActive = 1) as Total
     FROM AODTest t
@@ -5341,7 +5358,7 @@ function generateComplianceDashboard(startDate, endDate, employerFilter) {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY e.Category
   `, [startDate, endDate]);
-  
+
   return {
     summary: {
       totalWorkforce,
@@ -5352,10 +5369,10 @@ function generateComplianceDashboard(startDate, endDate, employerFilter) {
   };
 }
 
-function generatePolicyBreachRegister(startDate, endDate, employerFilter) {
-  const breaches = query(`
+async function generatePolicyBreachRegister(startDate, endDate, employerFilter) {
+  const breaches = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName, e.CompanyName,
-           CASE 
+           CASE
              WHEN t.OralResult = 'Refused' THEN 'Refusal'
              WHEN t.OralResult = 'Invalid' THEN 'Invalid Sample'
              WHEN t.ConfirmatoryResult = 'Substance Confirmed' AND t.MedicationReviewStatus = 'Inconsistent' THEN 'Confirmed Positive'
@@ -5366,12 +5383,12 @@ function generatePolicyBreachRegister(startDate, endDate, employerFilter) {
     JOIN Person p ON t.PersonID = p.PersonID
     LEFT JOIN Employer e ON p.EmployerID = e.EmployerID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
-      AND (t.OralResult IN ('Refused', 'Invalid') 
+      AND (t.OralResult IN ('Refused', 'Invalid')
            OR (t.ConfirmatoryResult = 'Substance Confirmed' AND t.MedicationReviewStatus = 'Inconsistent')
            OR t.BACFinalValue > 0)
     ORDER BY t.TestDate DESC
   `, [startDate, endDate]);
-  
+
   return {
     columns: [
       { key: 'TestNumber', label: 'Test #' },
@@ -5385,15 +5402,15 @@ function generatePolicyBreachRegister(startDate, endDate, employerFilter) {
   };
 }
 
-function generateAuditTrailReport(startDate, endDate, employerFilter) {
-  const audits = query(`
+async function generateAuditTrailReport(startDate, endDate, employerFilter) {
+  const audits = await queryAsync(`
     SELECT a.Timestamp, a.Action, a.TableName, a.RecordID, a.Details, a.UserID
     FROM AuditLog a
     WHERE DATE(a.Timestamp) BETWEEN ? AND ?
     ORDER BY a.Timestamp DESC
     LIMIT 500
   `, [startDate, endDate]);
-  
+
   return {
     columns: [
       { key: 'Timestamp', label: 'Time', type: 'datetime' },
@@ -5407,8 +5424,8 @@ function generateAuditTrailReport(startDate, endDate, employerFilter) {
   };
 }
 
-function generateSubstanceTrends(startDate, endDate, employerFilter) {
-  const byMonth = query(`
+async function generateSubstanceTrends(startDate, endDate, employerFilter) {
+  const byMonth = await queryAsync(`
     SELECT strftime('%Y-%m', t.TestDate) as Month,
            SUM(CASE WHEN t.OralResult = 'Non-Negative' THEN 1 ELSE 0 END) as NonNegative,
            SUM(CASE WHEN t.BACFinalValue > 0 THEN 1 ELSE 0 END) as AlcoholPositive,
@@ -5419,9 +5436,9 @@ function generateSubstanceTrends(startDate, endDate, employerFilter) {
     GROUP BY strftime('%Y-%m', t.TestDate)
     ORDER BY Month
   `, [startDate, endDate]);
-  
-  const byDayOfWeek = query(`
-    SELECT 
+
+  const byDayOfWeek = await queryAsync(`
+    SELECT
       CASE CAST(strftime('%w', t.TestDate) AS INTEGER)
         WHEN 0 THEN 'Sunday'
         WHEN 1 THEN 'Monday'
@@ -5439,15 +5456,15 @@ function generateSubstanceTrends(startDate, endDate, employerFilter) {
     GROUP BY strftime('%w', t.TestDate)
     ORDER BY CAST(strftime('%w', t.TestDate) AS INTEGER)
   `, [startDate, endDate]);
-  
+
   return {
     summary: { monthlyTrend: byMonth.length, dayOfWeekAnalysis: byDayOfWeek.length },
     details: [...byMonth.map(r => ({ ...r, Type: 'Monthly' })), ...byDayOfWeek.map(r => ({ ...r, Type: 'DayOfWeek' }))]
   };
 }
 
-function generateHighRiskSegmentation(startDate, endDate, employerFilter) {
-  const byEmployerCategory = query(`
+async function generateHighRiskSegmentation(startDate, endDate, employerFilter) {
+  const byEmployerCategory = await queryAsync(`
     SELECT e.Category,
            COUNT(*) as TotalTests,
            SUM(CASE WHEN t.OralResult = 'Non-Negative' OR t.BACFinalValue > 0 THEN 1 ELSE 0 END) as Positives,
@@ -5458,8 +5475,8 @@ function generateHighRiskSegmentation(startDate, endDate, employerFilter) {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY e.Category
   `, [startDate, endDate]);
-  
-  const repeatOffenders = query(`
+
+  const repeatOffenders = await queryAsync(`
     SELECT p.PersonID, COUNT(*) as NonNegativeCount
     FROM AODTest t
     JOIN Person p ON t.PersonID = p.PersonID
@@ -5468,7 +5485,7 @@ function generateHighRiskSegmentation(startDate, endDate, employerFilter) {
     GROUP BY p.PersonID
     HAVING COUNT(*) > 1
   `, [startDate, endDate]);
-  
+
   return {
     summary: {
       repeatIndividuals: repeatOffenders.length
@@ -5477,8 +5494,8 @@ function generateHighRiskSegmentation(startDate, endDate, employerFilter) {
   };
 }
 
-function generateTestTypeEffectiveness(startDate, endDate, employerFilter) {
-  const byType = query(`
+async function generateTestTypeEffectiveness(startDate, endDate, employerFilter) {
+  const byType = await queryAsync(`
     SELECT tt.Name as TestType,
            COUNT(*) as TotalTests,
            SUM(CASE WHEN t.OralResult = 'Non-Negative' OR t.BACFinalValue > 0 THEN 1 ELSE 0 END) as Positives,
@@ -5490,7 +5507,7 @@ function generateTestTypeEffectiveness(startDate, endDate, employerFilter) {
     GROUP BY t.TestTypeID
     ORDER BY YieldRate DESC
   `, [startDate, endDate]);
-  
+
   return {
     columns: [
       { key: 'TestType', label: 'Test Type' },
@@ -5502,16 +5519,16 @@ function generateTestTypeEffectiveness(startDate, endDate, employerFilter) {
   };
 }
 
-function generateDailyPresentationReport(startDate, endDate) {
-  const summary = query(`
+async function generateDailyPresentationReport(startDate, endDate) {
+  const summary = (await queryAsync(`
     SELECT COUNT(*) as Total,
            SUM(CASE WHEN WrNwr LIKE 'WR%' THEN 1 ELSE 0 END) as WorkRelated,
            SUM(CASE WHEN WrNwr LIKE 'NWR%' OR WrNwr = 'Camp' THEN 1 ELSE 0 END) as NonWorkRelated
     FROM PatientEvent
     WHERE EventDate BETWEEN ? AND ?
-  `, [startDate, endDate])[0];
-  
-  const byDate = query(`
+  `, [startDate, endDate]))[0];
+
+  const byDate = await queryAsync(`
     SELECT EventDate, COUNT(*) as Count,
            SUM(CASE WHEN WrNwr LIKE 'WR%' THEN 1 ELSE 0 END) as WR,
            SUM(CASE WHEN WrNwr LIKE 'NWR%' OR WrNwr = 'Camp' THEN 1 ELSE 0 END) as NWR
@@ -5520,12 +5537,12 @@ function generateDailyPresentationReport(startDate, endDate) {
     GROUP BY EventDate
     ORDER BY EventDate
   `, [startDate, endDate]);
-  
+
   return { summary, details: byDate };
 }
 
-function generateWeeklyEventReport(startDate, endDate) {
-  const events = query(`
+async function generateWeeklyEventReport(startDate, endDate) {
+  const events = await queryAsync(`
     SELECT pe.*, p.FullName, e.CompanyName
     FROM PatientEvent pe
     JOIN Person p ON pe.PersonID = p.PersonID
@@ -5533,13 +5550,13 @@ function generateWeeklyEventReport(startDate, endDate) {
     WHERE pe.EventDate BETWEEN ? AND ?
     ORDER BY pe.EventDate, pe.EventTime
   `, [startDate, endDate]);
-  
-  const byType = query(`
+
+  const byType = await queryAsync(`
     SELECT WrNwr as EventType, COUNT(*) as Count
     FROM PatientEvent WHERE EventDate BETWEEN ? AND ?
     GROUP BY WrNwr ORDER BY Count DESC
   `, [startDate, endDate]);
-  
+
   return {
     summary: { totalEvents: events.length },
     details: events,
@@ -5547,10 +5564,10 @@ function generateWeeklyEventReport(startDate, endDate) {
   };
 }
 
-function generateClinicalWorkloadReport(startDate, endDate) {
-  const byShift = query(`
-    SELECT 
-      CASE 
+async function generateClinicalWorkloadReport(startDate, endDate) {
+  const byShift = await queryAsync(`
+    SELECT
+      CASE
         WHEN CAST(substr(EventTime, 1, 2) AS INTEGER) < 12 THEN 'Morning (00:00-11:59)'
         WHEN CAST(substr(EventTime, 1, 2) AS INTEGER) < 18 THEN 'Afternoon (12:00-17:59)'
         ELSE 'Night (18:00-23:59)'
@@ -5560,15 +5577,15 @@ function generateClinicalWorkloadReport(startDate, endDate) {
     WHERE EventDate BETWEEN ? AND ? AND EventTime IS NOT NULL
     GROUP BY Shift
   `, [startDate, endDate]);
-  
-  const byDay = query(`
+
+  const byDay = await queryAsync(`
     SELECT EventDate, COUNT(*) as Count
     FROM PatientEvent
     WHERE EventDate BETWEEN ? AND ?
     GROUP BY EventDate
     ORDER BY EventDate
   `, [startDate, endDate]);
-  
+
   return {
     summary: { peakAnalysis: byShift.length },
     details: byDay,
@@ -5576,10 +5593,10 @@ function generateClinicalWorkloadReport(startDate, endDate) {
   };
 }
 
-function generateDataQualityReport(startDate, endDate, employerFilter) {
-  const issues = query(`
+async function generateDataQualityReport(startDate, endDate, employerFilter) {
+  const issues = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName,
-           CASE 
+           CASE
              WHEN t.OralResult IS NULL OR t.OralResult = '' THEN 'Missing Oral Result'
              WHEN t.OralResult = 'Non-Negative' AND t.LabReference IS NULL THEN 'Non-Negative without Lab Reference'
              WHEN t.TestTime IS NULL THEN 'Missing Test Time'
@@ -5594,7 +5611,7 @@ function generateDataQualityReport(startDate, endDate, employerFilter) {
            OR t.ClinicianID IS NULL)
     ORDER BY t.TestDate DESC
   `, [startDate, endDate]);
-  
+
   return {
     columns: [
       { key: 'TestNumber', label: 'Test #' },
@@ -5606,11 +5623,11 @@ function generateDataQualityReport(startDate, endDate, employerFilter) {
   };
 }
 
-function generateLogicExceptionReport(startDate, endDate, employerFilter) {
-  const exceptions = query(`
+async function generateLogicExceptionReport(startDate, endDate, employerFilter) {
+  const exceptions = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName, e.CompanyName,
            t.OralResult, t.ConfirmatoryResult,
-           CASE 
+           CASE
              WHEN t.OralResult = 'Non-Negative' AND t.ConfirmatoryResult IS NULL AND t.IsPending = 0 THEN 'Non-Negative without lab follow-up'
              WHEN t.OralResult = 'Negative' AND t.BACFinalValue > 0 THEN 'Drug negative but alcohol positive'
            END as Exception
@@ -5622,7 +5639,7 @@ function generateLogicExceptionReport(startDate, endDate, employerFilter) {
            OR (t.OralResult = 'Negative' AND t.BACFinalValue > 0))
     ORDER BY t.TestDate DESC
   `, [startDate, endDate]);
-  
+
   return {
     columns: [
       { key: 'TestNumber', label: 'Test #' },
@@ -5635,8 +5652,8 @@ function generateLogicExceptionReport(startDate, endDate, employerFilter) {
   };
 }
 
-function generateNearMissReport(startDate, endDate, employerFilter) {
-  const nearMisses = query(`
+async function generateNearMissReport(startDate, endDate, employerFilter) {
+  const nearMisses = await queryAsync(`
     SELECT t.TestNumber, t.TestDate, p.FullName, e.CompanyName,
            t.OralResult, t.ConfirmatoryResult
     FROM AODTest t
@@ -5647,7 +5664,7 @@ function generateNearMissReport(startDate, endDate, employerFilter) {
       AND t.ConfirmatoryResult = 'Negative'
     ORDER BY t.TestDate DESC
   `, [startDate, endDate]);
-  
+
   return {
     summary: { nearMissCount: nearMisses.length },
     columns: [
@@ -5662,9 +5679,9 @@ function generateNearMissReport(startDate, endDate, employerFilter) {
   };
 }
 
-function generateRepeatRiskReport(startDate, endDate, employerFilter) {
-  const repeats = query(`
-    SELECT p.PersonID, 
+async function generateRepeatRiskReport(startDate, endDate, employerFilter) {
+  const repeats = await queryAsync(`
+    SELECT p.PersonID,
            'Person ' || p.PersonID as DeIdentified,
            e.CompanyName,
            COUNT(*) as IncidentCount,
@@ -5678,7 +5695,7 @@ function generateRepeatRiskReport(startDate, endDate, employerFilter) {
     HAVING COUNT(*) > 1
     ORDER BY IncidentCount DESC
   `, [startDate, endDate]);
-  
+
   return {
     summary: { repeatIndividuals: repeats.length },
     columns: [
@@ -5693,8 +5710,8 @@ function generateRepeatRiskReport(startDate, endDate, employerFilter) {
 
 // ÔöÇÔöÇ Patient Governance ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
 
-function generateAcuityCasemix(startDate, endDate) {
-  const rows = query(`
+async function generateAcuityCasemix(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT Classification,
            WrNwr,
            COUNT(*) as Total,
@@ -5718,8 +5735,8 @@ function generateAcuityCasemix(startDate, endDate) {
   };
 }
 
-function generateDispositionReport(startDate, endDate) {
-  const rows = query(`
+async function generateDispositionReport(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT COALESCE(NULLIF(Referral,''), 'Self Care / No Referral') as Disposition,
            WrNwr,
            COUNT(*) as Total
@@ -5739,8 +5756,8 @@ function generateDispositionReport(startDate, endDate) {
   };
 }
 
-function generateEdReferralReport(startDate, endDate) {
-  const rows = query(`
+async function generateEdReferralReport(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT EventDate as Date, PatientName, WrNwr, Classification,
            BodyLocation, Referral, Comment
     FROM PatientEvent
@@ -5748,7 +5765,7 @@ function generateEdReferralReport(startDate, endDate) {
       AND Referral LIKE '%ED%'
     ORDER BY EventDate DESC
   `, [startDate, endDate]);
-  const total = query(`SELECT COUNT(*) as Total FROM PatientEvent WHERE EventDate BETWEEN ? AND ?`, [startDate, endDate])[0] || {};
+  const total = (await queryAsync(`SELECT COUNT(*) as Total FROM PatientEvent WHERE EventDate BETWEEN ? AND ?`, [startDate, endDate]))[0] || {};
   return {
     summary: { edReferrals: rows.length, totalPresentations: total.Total || 0 },
     columns: [
@@ -5766,8 +5783,8 @@ function generateEdReferralReport(startDate, endDate) {
 
 // ÔöÇÔöÇ Patient Safety / WHS ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
 
-function generateWriAnalysis(startDate, endDate) {
-  const rows = query(`
+async function generateWriAnalysis(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT BodyLocation, InjuryType, COUNT(*) as Total,
            SUM(CASE WHEN Referral LIKE '%ED%' THEN 1 ELSE 0 END) as EDReferrals
     FROM PatientEvent
@@ -5788,8 +5805,8 @@ function generateWriAnalysis(startDate, endDate) {
   };
 }
 
-function generateLostTimeReport(startDate, endDate) {
-  const rows = query(`
+async function generateLostTimeReport(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT EventDate as Date, PatientName, WrNwr, Classification,
            BodyLocation, InjuryType, RtwPlan, Comment
     FROM PatientEvent
@@ -5814,8 +5831,8 @@ function generateLostTimeReport(startDate, endDate) {
   };
 }
 
-function generateNwrHospital(startDate, endDate) {
-  const rows = query(`
+async function generateNwrHospital(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT EventDate as Date, PatientName, Classification,
            BodyLocation, Referral, Comment
     FROM PatientEvent
@@ -5840,8 +5857,8 @@ function generateNwrHospital(startDate, endDate) {
 
 // ÔöÇÔöÇ Integrated AOD + Patient ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
 
-function generatePostIncidentLinkage(startDate, endDate, employerFilter) {
-  const rows = query(`
+async function generatePostIncidentLinkage(startDate, endDate, employerFilter) {
+  const rows = await queryAsync(`
     SELECT t.TestDate, p.FullName as Worker, e.CompanyName as Employer,
            tt.Name as TestType, t.OverallAODResult, t.TestStatus
     FROM AODTest t
@@ -5866,8 +5883,8 @@ function generatePostIncidentLinkage(startDate, endDate, employerFilter) {
   };
 }
 
-function generateInjuryAodCorrelation(startDate, endDate, employerFilter) {
-  const rows = query(`
+async function generateInjuryAodCorrelation(startDate, endDate, employerFilter) {
+  const rows = await queryAsync(`
     SELECT p.FullName as Worker, e.CompanyName as Employer,
            COUNT(DISTINCT t.TestID) as AodTests,
            GROUP_CONCAT(DISTINCT t.OverallAODResult) as AodResults
@@ -5893,8 +5910,8 @@ function generateInjuryAodCorrelation(startDate, endDate, employerFilter) {
 
 // ÔöÇÔöÇ Training Reports ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
 
-function generateEsoTrainingReport(startDate, endDate) {
-  const rows = query(`
+async function generateEsoTrainingReport(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT tr.TrainingDate as Date, tr.TrainingType, tr.Topic,
            t.FullName as Trainer, tr.Hours,
            COUNT(ta.AttendeeID) as Attendees,
@@ -5922,8 +5939,8 @@ function generateEsoTrainingReport(startDate, endDate) {
   };
 }
 
-function generateCpdSummaryReport(startDate, endDate) {
-  const rows = query(`
+async function generateCpdSummaryReport(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT ta.FullName as Clinician,
            SUM(CASE WHEN tr.Passed = 1 THEN tr.Hours ELSE 0 END) as CpdHours,
            COUNT(DISTINCT tr.TrainingID) as Sessions,
@@ -5946,8 +5963,8 @@ function generateCpdSummaryReport(startDate, endDate) {
   };
 }
 
-function generateWorkforceCertReport(startDate, endDate) {
-  const rows = query(`
+async function generateWorkforceCertReport(startDate, endDate) {
+  const rows = await queryAsync(`
     SELECT TrainingType as Certification,
            COUNT(*) as Records,
            MIN(TrainingDate) as EarliestDate,
@@ -5971,8 +5988,8 @@ function generateWorkforceCertReport(startDate, endDate) {
 
 // ÔöÇÔöÇ Executive ÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇÔöÇ
 
-function generateQuarterlyAodReport(startDate, endDate, employerFilter) {
-  const byMonth = query(`
+async function generateQuarterlyAodReport(startDate, endDate, employerFilter) {
+  const byMonth = await queryAsync(`
     SELECT strftime('%Y-%m', t.TestDate) as Month,
            COUNT(*) as Total,
            SUM(CASE WHEN t.OralResult = 'Non-Negative' THEN 1 ELSE 0 END) as NonNegative,
@@ -5983,12 +6000,12 @@ function generateQuarterlyAodReport(startDate, endDate, employerFilter) {
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
     GROUP BY Month ORDER BY Month
   `, [startDate, endDate]);
-  const totals = query(`
+  const totals = (await queryAsync(`
     SELECT COUNT(*) as TotalTests,
            SUM(CASE WHEN OralResult='Non-Negative' THEN 1 ELSE 0 END) as TotalNonNeg
     FROM AODTest t JOIN Person p ON t.PersonID=p.PersonID
     WHERE t.TestDate BETWEEN ? AND ? ${employerFilter}
-  `, [startDate, endDate])[0] || {};
+  `, [startDate, endDate]))[0] || {};
   return {
     summary: {
       totalTests: totals.TotalTests || 0,
@@ -6006,8 +6023,8 @@ function generateQuarterlyAodReport(startDate, endDate, employerFilter) {
   };
 }
 
-function generateIncidentAodReport(startDate, endDate, employerFilter) {
-  const rows = query(`
+async function generateIncidentAodReport(startDate, endDate, employerFilter) {
+  const rows = await queryAsync(`
     SELECT t.TestDate as Date, p.FullName as Worker, e.CompanyName as Employer,
            tt.Name as TestType, t.OralResult, t.OverallAODResult, t.Notes
     FROM AODTest t
@@ -6045,16 +6062,16 @@ app.post('/api/reports/export/:reportId', async (req, res) => {
 
 // Test helper endpoints (for E2E testing only)
 // Clear test data - only works in test/development mode
-app.post('/api/test/cleanup', (req, res) => {
+app.post('/api/test/cleanup', async (req, res) => {
   if (process.env.NODE_ENV === 'production') {
     return res.status(403).json({ error: 'Cleanup not allowed in production' });
   }
   try {
     // Delete test data (keep lookup tables)
-    run('DELETE FROM AODTest WHERE TestNumber LIKE \'TEST-%\' OR TestNumber LIKE \'E2E-%\'');
-    run('DELETE FROM NonNegativeRecord WHERE TypeOfTest = \'Test\'');
-    run('DELETE FROM PendingResult');
-    run('DELETE FROM PatientEvent WHERE EventDate > date(\'now\', \'-1 day\')');
+    await runAsync('DELETE FROM AODTest WHERE TestNumber LIKE \'TEST-%\' OR TestNumber LIKE \'E2E-%\'');
+    await runAsync('DELETE FROM NonNegativeRecord WHERE TypeOfTest = \'Test\'');
+    await runAsync('DELETE FROM PendingResult');
+    await runAsync('DELETE FROM PatientEvent WHERE EventDate > date(\'now\', \'-1 day\')');
     res.json({ message: 'Test data cleaned up' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6071,24 +6088,24 @@ app.post('/api/aod-tests', (req, res) => {
 
 // Upload attachment(s) for a test record
 // Categories: 'Initial Test Record', 'Lab Results', 'Chain of Custody', 'Other'
-app.post('/api/tests/:testId/attachments', upload.array('files', 10), (req, res) => {
+app.post('/api/tests/:testId/attachments', upload.array('files', 10), async (req, res) => {
   const { testId } = req.params;
   const { category, description } = req.body;
-  
-  const test = queryOne('SELECT * FROM AODTest WHERE TestID = ?', [testId]);
+
+  const test = await queryOneAsync('SELECT * FROM AODTest WHERE TestID = ?', [testId]);
   if (!test) return res.status(404).json({ error: 'Test not found' });
-  
+
   if (!req.files || req.files.length === 0) {
     return res.status(400).json({ error: 'No files uploaded' });
   }
-  
+
   const attachments = [];
   for (const file of req.files) {
-    const result = run(`
+    const result = await runAsync(`
       INSERT INTO Attachment (RecordType, RecordID, Category, FileName, OriginalFileName, FilePath, FileSize, MimeType, Description, UploadedBy)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, ['AODTest', testId, category || 'Other', file.filename, file.originalname, file.path, file.size, file.mimetype, description || null, null]);
-    
+
     attachments.push({
       id: result.lastInsertRowid,
       fileName: file.filename,
@@ -6098,53 +6115,53 @@ app.post('/api/tests/:testId/attachments', upload.array('files', 10), (req, res)
       mimeType: file.mimetype
     });
   }
-  
-  logAudit(null, 'UPLOAD', 'Attachment', testId, `Uploaded ${req.files.length} file(s) to test ${test.TestNumber}`);
+
+  await logAudit(null, 'UPLOAD', 'Attachment', testId, `Uploaded ${req.files.length} file(s) to test ${test.TestNumber}`);
   res.json({ message: `${req.files.length} file(s) uploaded`, attachments });
 });
 
 // List attachments for a test
-app.get('/api/tests/:testId/attachments', (req, res) => {
+app.get('/api/tests/:testId/attachments', async (req, res) => {
   const { testId } = req.params;
   const { category } = req.query;
-  
+
   let sql = `
     SELECT AttachmentID, Category, FileName, OriginalFileName, FileSize, MimeType, Description, UploadedAt
     FROM Attachment
     WHERE RecordType = 'AODTest' AND RecordID = ?
   `;
   const params = [testId];
-  
+
   if (category) {
     sql += ' AND Category = ?';
     params.push(category);
   }
-  
+
   sql += ' ORDER BY UploadedAt DESC';
-  
-  res.json(query(sql, params));
+
+  res.json(await queryAsync(sql, params));
 });
 
 // Download/view an attachment
-app.get('/api/attachments/:attachmentId/download', (req, res) => {
-  const attachment = queryOne('SELECT * FROM Attachment WHERE AttachmentID = ?', [req.params.attachmentId]);
+app.get('/api/attachments/:attachmentId/download', async (req, res) => {
+  const attachment = await queryOneAsync('SELECT * FROM Attachment WHERE AttachmentID = ?', [req.params.attachmentId]);
   if (!attachment) return res.status(404).json({ error: 'Attachment not found' });
-  
+
   const filePath = attachment.FilePath;
   if (!existsSync(filePath)) {
     return res.status(404).json({ error: 'File not found on disk' });
   }
-  
+
   res.setHeader('Content-Type', attachment.MimeType || 'application/octet-stream');
   res.setHeader('Content-Disposition', `inline; filename="${attachment.OriginalFileName || attachment.FileName}"`);
   res.sendFile(filePath);
 });
 
 // Delete an attachment
-app.delete('/api/attachments/:attachmentId', (req, res) => {
-  const attachment = queryOne('SELECT * FROM Attachment WHERE AttachmentID = ?', [req.params.attachmentId]);
+app.delete('/api/attachments/:attachmentId', async (req, res) => {
+  const attachment = await queryOneAsync('SELECT * FROM Attachment WHERE AttachmentID = ?', [req.params.attachmentId]);
   if (!attachment) return res.status(404).json({ error: 'Attachment not found' });
-  
+
   // Delete file from disk
   if (existsSync(attachment.FilePath)) {
     try {
@@ -6153,23 +6170,23 @@ app.delete('/api/attachments/:attachmentId', (req, res) => {
       logger.error('Error deleting attachment file', { error: err.message, path: attachment.FilePath });
     }
   }
-  
+
   // Delete from database
-  run('DELETE FROM Attachment WHERE AttachmentID = ?', [req.params.attachmentId]);
-  
-  logAudit(null, 'DELETE', 'Attachment', req.params.attachmentId, `Deleted attachment: ${attachment.OriginalFileName}`);
+  await runAsync('DELETE FROM Attachment WHERE AttachmentID = ?', [req.params.attachmentId]);
+
+  await logAudit(null, 'DELETE', 'Attachment', req.params.attachmentId, `Deleted attachment: ${attachment.OriginalFileName}`);
   res.json({ message: 'Attachment deleted' });
 });
 
 // Get attachment categories summary for a test
-app.get('/api/tests/:testId/attachments/summary', (req, res) => {
-  const summary = query(`
+app.get('/api/tests/:testId/attachments/summary', async (req, res) => {
+  const summary = await queryAsync(`
     SELECT Category, COUNT(*) as Count
     FROM Attachment
     WHERE RecordType = 'AODTest' AND RecordID = ?
     GROUP BY Category
   `, [req.params.testId]);
-  
+
   res.json(summary);
 });
 
@@ -6198,14 +6215,14 @@ const pdfUpload = multer({
 // Preview PDF content (for debugging/understanding structure)
 app.post('/api/random-lists/preview-pdf', pdfUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No PDF file uploaded' });
-  
+
   try {
     const dataBuffer = readFileSync(req.file.path);
     const pdfData = await pdfParse(dataBuffer);
-    
+
     // Clean up temp file
     unlinkSync(req.file.path);
-    
+
     res.json({
       text: pdfData.text,
       numPages: pdfData.numpages,
@@ -6219,44 +6236,44 @@ app.post('/api/random-lists/preview-pdf', pdfUpload.single('file'), async (req, 
 
 // Import PDF and create random test list
 app.post('/api/random-lists/import', pdfUpload.single('file'), async (req, res) => {
-  logger.info('PDF import request received', { 
-    hasFile: !!req.file, 
+  logger.info('PDF import request received', {
+    hasFile: !!req.file,
     body: req.body,
     fileInfo: req.file ? { originalname: req.file.originalname, size: req.file.size, path: req.file.path } : null
   });
-  
+
   if (!req.file) return res.status(400).json({ error: 'No PDF file uploaded' });
-  
+
   const { listDate, shift, employerId: defaultEmployerId, testTypeId } = req.body;
   if (!listDate || !shift) {
     unlinkSync(req.file.path);
     return res.status(400).json({ error: 'listDate and shift are required' });
   }
-  
+
   try {
     const dataBuffer = readFileSync(req.file.path);
     logger.info('PDF file read', { size: dataBuffer.length });
     const pdfData = await pdfParse(dataBuffer);
     const text = pdfData.text;
     logger.info('PDF parsed', { textLength: text.length, preview: text.substring(0, 200) });
-    
+
     // Parse the PDF text to extract employee entries
     // This parser handles various formats - adjust based on actual PDF structure
     const entries = parseRandomListPDF(text);
     logger.info('PDF entries parsed', { count: entries.length, entries: entries.slice(0, 3) });
-    
+
     if (entries.length === 0) {
       unlinkSync(req.file.path);
-      return res.status(400).json({ 
-        error: 'No entries found in PDF', 
+      return res.status(400).json({
+        error: 'No entries found in PDF',
         rawText: text.substring(0, 2000) // Return sample for debugging
       });
     }
-    
+
     // Create the list record
     let listId;
     try {
-      const listResult = run(`
+      const listResult = await runAsync(`
         INSERT INTO RandomTestList (ListDate, Shift, SourceFileName, ImportedBy, DefaultEmployerID, TestTypeID)
         VALUES (?, ?, ?, ?, ?, ?)
       `, [listDate, shift, req.file.originalname, null, defaultEmployerId ? parseInt(defaultEmployerId) : null, testTypeId ? parseInt(testTypeId) : null]);
@@ -6266,7 +6283,7 @@ app.post('/api/random-lists/import', pdfUpload.single('file'), async (req, res) 
       logger.error('Failed to create RandomTestList', { error: err.message });
       throw err;
     }
-    
+
     // Insert entries with employer classification
     let insertedCount = 0;
     for (const entry of entries) {
@@ -6274,36 +6291,36 @@ app.post('/api/random-lists/import', pdfUpload.single('file'), async (req, res) 
         // Try to match with existing person by name or employee number
         let matchedPersonId = null;
         if (entry.employeeNumber) {
-          const person = queryOne('SELECT PersonID FROM Person WHERE BadgeNumber = ?', [entry.employeeNumber]);
+          const person = await queryOneAsync('SELECT PersonID FROM Person WHERE BadgeNumber = ?', [entry.employeeNumber]);
           if (person) matchedPersonId = person.PersonID;
         }
         if (!matchedPersonId && entry.employeeName) {
           // Try exact match first
-          let person = queryOne('SELECT PersonID FROM Person WHERE LOWER(TRIM(FullName)) = LOWER(TRIM(?))', [entry.employeeName]);
+          let person = await queryOneAsync('SELECT PersonID FROM Person WHERE LOWER(TRIM(FullName)) = LOWER(TRIM(?))', [entry.employeeName]);
           if (!person) {
             // Try surname-based match (unambiguous only)
             const surname = getSurname(entry.employeeName);
             if (surname.length > 1) {
-              const candidates = query('SELECT PersonID, FullName FROM Person WHERE IsActive = 1', []);
+              const candidates = await queryAsync('SELECT PersonID, FullName FROM Person WHERE IsActive = 1', []);
               const matched = candidates.filter(p => getSurname(p.FullName) === surname);
               if (matched.length === 1) person = matched[0];
             }
           }
           if (person) matchedPersonId = person.PersonID;
         }
-        
+
         // Get or create employer with automatic SCJV/Contractor classification
         let employerId = null;
         let employerCategory = null;
         if (entry.department) {
-          const employer = getOrCreateEmployer(entry.department);
+          const employer = await getOrCreateEmployer(entry.department);
           if (employer) {
             employerId = employer.EmployerID;
             employerCategory = employer.Category;
           }
         }
-        
-        run(`
+
+        await runAsync(`
           INSERT INTO RandomTestEntry (ListID, EmployeeNumber, EmployeeName, Department, Position, StatusNote, EmployerID, EmployerCategory, MatchedPersonID)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, [listId, entry.employeeNumber, entry.employeeName, entry.department, entry.position, entry.note || null, employerId, employerCategory, matchedPersonId]);
@@ -6312,37 +6329,37 @@ app.post('/api/random-lists/import', pdfUpload.single('file'), async (req, res) 
         logger.error('Failed to insert entry', { entry, error: err.message });
       }
     }
-    
+
     logger.info('Entries inserted', { insertedCount, total: entries.length });
-    
+
     // Auto-schedule entries with matched persons as ScheduledTest entries
     let scheduledCount = 0;
-    const importedEntries = query(`
+    const importedEntries = await queryAsync(`
       SELECT EntryID, MatchedPersonID, EmployerID FROM RandomTestEntry WHERE ListID = ? AND MatchedPersonID IS NOT NULL
     `, [listId]);
-    
+
     for (const entry of importedEntries) {
       try {
-        run(`
+        await runAsync(`
           INSERT INTO ScheduledTest (PersonID, EmployerID, ScheduledDate, ScheduledTime, TestTypeID, SourceType, SourceID, Status, Notes)
           VALUES (?, ?, ?, NULL, ?, 'RandomList', ?, 'Scheduled', 'Auto-scheduled from imported list')
         `, [entry.MatchedPersonID, entry.EmployerID || null, listDate, testTypeId || null, entry.EntryID]);
         scheduledCount++;
-        
+
         // Mark the RandomTestEntry as scheduled
-        run(`UPDATE RandomTestEntry SET Status = 'Scheduled' WHERE EntryID = ?`, [entry.EntryID]);
+        await runAsync(`UPDATE RandomTestEntry SET Status = 'Scheduled' WHERE EntryID = ?`, [entry.EntryID]);
       } catch (err) {
         logger.error('Failed to auto-schedule entry', { entryId: entry.EntryID, error: err.message });
       }
     }
-    
+
     logger.info('Auto-scheduled entries', { scheduledCount });
-    
+
     // Clean up temp file
     unlinkSync(req.file.path);
-    
-    logAudit(null, 'IMPORT', 'RandomTestList', listId, `Imported ${entries.length} entries, auto-scheduled ${scheduledCount}`);
-    
+
+    await logAudit(null, 'IMPORT', 'RandomTestList', listId, `Imported ${entries.length} entries, auto-scheduled ${scheduledCount}`);
+
     res.json({
       message: `Imported ${entries.length} entries`,
       listId,
@@ -6361,58 +6378,58 @@ app.post('/api/random-lists/import', pdfUpload.single('file'), async (req, res) 
 function parseRandomListPDF(text) {
   const entries = [];
   const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0);
-  
+
   // Pattern for Clough/Perdaman format with PCH Civil:
   // "NAME45826 Perdaman CeresPCH Civil45826 - WORK_STATUS"
   // "NAME45826 Perdaman CeresEMPLOYER45826 - WORK_STATUS"
   const cloughFullPattern = /^([A-Z][A-Z\-\' ]+,\s*[A-Za-z\-\' ]+?)(\d{5})\s*Perdaman\s*Ceres(.+?)(\d{5})\s*-\s*(.+)$/i;
-  
+
   // Pattern for name with PCH Civil directly after (no space between Ceres and PCH)
   const cloughPCHPattern = /^([A-Z][A-Z\-\' ]+,\s*[A-Za-z\-\' ]+?)(\d{5})\s*Perdaman\s*CeresPCH\s*Civil(.+?)$/i;
-  
+
   // Partial pattern (name + project code but employer may be on next line)
   const cloughPartialPattern = /^([A-Z][A-Z\-\' ]+,\s*[A-Za-z\-\' ]+?)(\d{5})\s*Perdaman\s*Ceres$/i;
-  
+
   // Pattern for name ending with "Perdaman Ceres" but no space after (PCH Civil case)
   const cloughPartialPCHPattern = /^([A-Z][A-Z\-\' ]+,\s*[A-Za-z\-\' ]+?)(\d{5})\s*Perdaman\s*CeresPCH$/i;
-  
+
   // Pattern for standard "LASTNAME, Firstname" format
   const standardNamePattern = /^([A-Z][A-Z\-\']+,\s*[A-Za-z\s\-\']+)$/;
 
   // Pattern for lines that are just employer + work status (continuation)
   const continuationPattern = /^(.+?)(\d{5})\s*-\s*(.+)$/;
-  
+
   // Pattern for PCH Civil continuation (employer part + code + status)
   const pchCivilPattern = /^PCH\s*Civil(.+?)(\d{5})\s*-\s*(.+)$/i;
-  
+
   let pendingEntry = null;
   let debugLines = [];
-  
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const lowerLine = line.toLowerCase();
     debugLines.push(line);
-    
+
     // Skip header/footer lines (but not if we have a pending entry - might be employer continuation)
-    const isHeaderFooter = 
+    const isHeaderFooter =
       lowerLine.includes('random test selection') ||
-      lowerLine.includes('nameworkgroup') || 
+      lowerLine.includes('nameworkgroup') ||
       lowerLine.includes('name workgroup') ||
       (lowerLine.includes('page ') && /\d+\s*of\s*\d+/.test(lowerLine)) ||
       /^\d{2}-[a-z]{3}-\d{4}/i.test(line) ||
       /^\d{1,2}:\d{2}:\d{2}/.test(line);
-    
+
     if (isHeaderFooter && !pendingEntry) continue;
     if (isHeaderFooter && pendingEntry) {
       entries.push(pendingEntry);
       pendingEntry = null;
       continue;
     }
-    
+
     // Skip standalone "Clough" header (but allow "CLOUGH PROJECTS" as employer)
     if (lowerLine === 'clough' && !pendingEntry) continue;
     if (line.length < 5) continue;
-    
+
     // Try full Clough format first (all on one line)
     const fullMatch = line.match(cloughFullPattern);
     if (fullMatch) {
@@ -6420,7 +6437,7 @@ function parseRandomListPDF(text) {
         entries.push(pendingEntry);
         pendingEntry = null;
       }
-      
+
       entries.push({
         employeeNumber: fullMatch[2],
         employeeName: fullMatch[1].trim(),
@@ -6430,7 +6447,7 @@ function parseRandomListPDF(text) {
       });
       continue;
     }
-    
+
     // Try PCH Civil pattern (no space between Ceres and PCH)
     const pchMatch = line.match(cloughPCHPattern);
     if (pchMatch) {
@@ -6438,7 +6455,7 @@ function parseRandomListPDF(text) {
         entries.push(pendingEntry);
         pendingEntry = null;
       }
-      
+
       entries.push({
         employeeNumber: pchMatch[2],
         employeeName: pchMatch[1].trim(),
@@ -6448,14 +6465,14 @@ function parseRandomListPDF(text) {
       });
       continue;
     }
-    
+
     // Try partial pattern (name ends with "Perdaman Ceres" but employer is on next line)
     const partialMatch = line.match(cloughPartialPattern);
     if (partialMatch) {
       if (pendingEntry) {
         entries.push(pendingEntry);
       }
-      
+
       pendingEntry = {
         employeeNumber: partialMatch[2],
         employeeName: partialMatch[1].trim(),
@@ -6465,14 +6482,14 @@ function parseRandomListPDF(text) {
       };
       continue;
     }
-    
+
     // Try partial pattern ending with "Perdaman CeresPCH"
     const partialPCHMatch = line.match(cloughPartialPCHPattern);
     if (partialPCHMatch) {
       if (pendingEntry) {
         entries.push(pendingEntry);
       }
-      
+
       pendingEntry = {
         employeeNumber: partialPCHMatch[2],
         employeeName: partialPCHMatch[1].trim(),
@@ -6483,7 +6500,7 @@ function parseRandomListPDF(text) {
       };
       continue;
     }
-    
+
     // Check if this line is a continuation for PCH Civil entries
     if (pendingEntry && pendingEntry._isPCH) {
       const pchContMatch = line.match(pchCivilPattern);
@@ -6496,7 +6513,7 @@ function parseRandomListPDF(text) {
         continue;
       }
     }
-    
+
     // Check if this line is a continuation (employer + work status)
     if (pendingEntry) {
       const contMatch = line.match(continuationPattern);
@@ -6507,13 +6524,13 @@ function parseRandomListPDF(text) {
         pendingEntry = null;
         continue;
       }
-      
+
       // Check for multi-line employer (no digits)
       if (!pendingEntry.department && /^[A-Z][A-Za-z\s\&]+$/.test(line) && !line.includes('45826')) {
         pendingEntry._partialEmployer = (pendingEntry._partialEmployer || '') + ' ' + line;
         continue;
       }
-      
+
       // Check if this line is just the work status part
       const statusOnlyMatch = line.match(/^(\d{5})\s*-\s*(.+)$/);
       if (statusOnlyMatch) {
@@ -6524,11 +6541,11 @@ function parseRandomListPDF(text) {
         pendingEntry = null;
         continue;
       }
-      
+
       entries.push(pendingEntry);
       pendingEntry = null;
     }
-    
+
     // Try standard "LASTNAME, Firstname" format
     const standardMatch = line.match(standardNamePattern);
     if (standardMatch && standardMatch[1].length >= 5 && standardMatch[1].length <= 50) {
@@ -6541,7 +6558,7 @@ function parseRandomListPDF(text) {
       });
       continue;
     }
-    
+
     // Try numbered entries
     const numberedMatch = line.match(/^\d+[\.\)]\s*([A-Z][A-Za-z\s\-\',]+)/);
     if (numberedMatch) {
@@ -6554,7 +6571,7 @@ function parseRandomListPDF(text) {
       });
       continue;
     }
-    
+
     // Try employee number + name format
     const empMatch = line.match(/^([A-Z]*\d+)\s+([A-Z][A-Za-z\s\-\',]+)/i);
     if (empMatch && empMatch[2].length > 3) {
@@ -6567,21 +6584,21 @@ function parseRandomListPDF(text) {
       });
     }
   }
-  
+
   if (pendingEntry) {
     entries.push(pendingEntry);
   }
-  
+
   logger.info('PDF parsed', { totalLines: lines.length, entriesFound: entries.length, sample: entries.slice(0, 3) });
   return entries;
 }
 
 // Get all random test lists
-app.get('/api/random-lists', (req, res) => {
+app.get('/api/random-lists', async (req, res) => {
   const { date, shift } = req.query;
-  
+
   let sql = `
-    SELECT l.*, 
+    SELECT l.*,
            (SELECT COUNT(*) FROM RandomTestEntry WHERE ListID = l.ListID) as TotalEntries,
            (SELECT COUNT(*) FROM RandomTestEntry WHERE ListID = l.ListID AND Status = 'Pending') as PendingCount,
            (SELECT COUNT(*) FROM RandomTestEntry WHERE ListID = l.ListID AND Status = 'Tested') as TestedCount
@@ -6589,19 +6606,19 @@ app.get('/api/random-lists', (req, res) => {
     WHERE 1=1
   `;
   const params = [];
-  
+
   if (date) { sql += ' AND l.ListDate = ?'; params.push(date); }
   if (shift) { sql += ' AND l.Shift = ?'; params.push(shift); }
-  
+
   sql += ' ORDER BY l.ListDate DESC, l.Shift';
-  
-  res.json(query(sql, params));
+
+  res.json(await queryAsync(sql, params));
 });
 
 // Get all entries for a specific date (across all lists for that date)
-app.get('/api/random-lists/for-date/:date', (req, res) => {
+app.get('/api/random-lists/for-date/:date', async (req, res) => {
   const date = req.params.date;
-  const entries = query(`
+  const entries = await queryAsync(`
     SELECT e.*, l.Shift, l.ListDate, l.ListID, l.TestTypeID as ListTestTypeID,
            COALESCE(e.EmployerID, l.DefaultEmployerID) as ResolvedEmployerID,
            COALESCE(p.FullName, e.EmployeeName) as DisplayName,
@@ -6622,26 +6639,26 @@ app.get('/api/random-lists/for-date/:date', (req, res) => {
 });
 
 // Update a random test entry status
-app.put('/api/random-lists/entries/:entryId', (req, res) => {
+app.put('/api/random-lists/entries/:entryId', async (req, res) => {
   const { status, testId } = req.body;
-  run('UPDATE RandomTestEntry SET Status = ?, TestID = ? WHERE EntryID = ?',
+  await runAsync('UPDATE RandomTestEntry SET Status = ?, TestID = ? WHERE EntryID = ?',
     [status, testId || null, req.params.entryId]);
   res.json({ message: 'Entry updated' });
 });
 
 // Delete a single random list entry
-app.delete('/api/random-lists/entries/:entryId', (req, res) => {
+app.delete('/api/random-lists/entries/:entryId', async (req, res) => {
   try {
-    const entry = queryOne('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
+    const entry = await queryOneAsync('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
     if (!entry) return res.status(404).json({ error: 'Entry not found' });
-    
+
     // Delete any associated scheduled test
     if (entry.Status === 'Scheduled') {
-      run('DELETE FROM ScheduledTest WHERE SourceType = ? AND SourceID = ?', ['RandomList', entry.EntryID]);
+      await runAsync('DELETE FROM ScheduledTest WHERE SourceType = ? AND SourceID = ?', ['RandomList', entry.EntryID]);
     }
-    
-    run('DELETE FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
-    logAudit(null, 'DELETE', 'RandomTestEntry', req.params.entryId, `Deleted entry: ${entry.EmployeeName}`);
+
+    await runAsync('DELETE FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
+    await logAudit(null, 'DELETE', 'RandomTestEntry', req.params.entryId, `Deleted entry: ${entry.EmployeeName}`);
     res.json({ message: 'Entry deleted' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6649,13 +6666,13 @@ app.delete('/api/random-lists/entries/:entryId', (req, res) => {
 });
 
 // Full edit of imported entry (name, department, position, rematch person)
-app.put('/api/random-lists/entries/:entryId/edit', (req, res) => {
+app.put('/api/random-lists/entries/:entryId/edit', async (req, res) => {
   try {
     const { employeeName, department, position, matchedPersonId, matchedEmployerId, displayName } = req.body;
     const entryId = req.params.entryId;
 
     // Get current entry to preserve ListID for rematching
-    const entry = queryOne('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [entryId]);
+    const entry = await queryOneAsync('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [entryId]);
     if (!entry) return res.status(404).json({ error: 'Entry not found' });
 
     // Build update fields
@@ -6670,7 +6687,7 @@ app.put('/api/random-lists/entries/:entryId/edit', (req, res) => {
     // Handle person rematching
     if (matchedPersonId !== undefined) {
       if (matchedPersonId) {
-        const person = queryOne('SELECT * FROM Person WHERE PersonID = ?', [matchedPersonId]);
+        const person = await queryOneAsync('SELECT * FROM Person WHERE PersonID = ?', [matchedPersonId]);
         if (person) {
           updates.push('MatchedPersonID = ?');
           params.push(matchedPersonId);
@@ -6679,7 +6696,7 @@ app.put('/api/random-lists/entries/:entryId/edit', (req, res) => {
           updates.push('MatchedEmployerID = ?');
           params.push(person.EmployerID || null);
           updates.push('MatchedEmployerName = ?');
-          const emp = person.EmployerID ? queryOne('SELECT CompanyName FROM Employer WHERE EmployerID = ?', [person.EmployerID]) : null;
+          const emp = person.EmployerID ? await queryOneAsync('SELECT CompanyName FROM Employer WHERE EmployerID = ?', [person.EmployerID]) : null;
           params.push(emp?.CompanyName || null);
         }
       } else {
@@ -6691,7 +6708,7 @@ app.put('/api/random-lists/entries/:entryId/edit', (req, res) => {
       }
     } else if (matchedEmployerId !== undefined && entry.MatchedPersonID) {
       // Just update employer name if person is matched
-      const emp = matchedEmployerId ? queryOne('SELECT CompanyName FROM Employer WHERE EmployerID = ?', [matchedEmployerId]) : null;
+      const emp = matchedEmployerId ? await queryOneAsync('SELECT CompanyName FROM Employer WHERE EmployerID = ?', [matchedEmployerId]) : null;
       updates.push('MatchedEmployerID = ?');
       params.push(matchedEmployerId || null);
       updates.push('MatchedEmployerName = ?');
@@ -6699,15 +6716,15 @@ app.put('/api/random-lists/entries/:entryId/edit', (req, res) => {
     }
 
     if (updates.length === 0) {
-      return res.json({ message: 'No changes', entry: queryOne('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [entryId]) });
+      return res.json({ message: 'No changes', entry: await queryOneAsync('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [entryId]) });
     }
 
     params.push(entryId);
     const sql = `UPDATE RandomTestEntry SET ${updates.join(', ')} WHERE EntryID = ?`;
-    run(sql, params);
+    await runAsync(sql, params);
 
     // Fetch updated entry
-    const updated = queryOne(`
+    const updated = await queryOneAsync(`
       SELECT e.*, p.FullName as MatchedPersonName, p.BadgeNumber as MatchedBadge
       FROM RandomTestEntry e
       LEFT JOIN Person p ON e.MatchedPersonID = p.PersonID
@@ -6721,11 +6738,11 @@ app.put('/api/random-lists/entries/:entryId/edit', (req, res) => {
 });
 
 // Get a specific list with its entries
-app.get('/api/random-lists/:listId', (req, res) => {
-  const list = queryOne('SELECT * FROM RandomTestList WHERE ListID = ?', [req.params.listId]);
+app.get('/api/random-lists/:listId', async (req, res) => {
+  const list = await queryOneAsync('SELECT * FROM RandomTestList WHERE ListID = ?', [req.params.listId]);
   if (!list) return res.status(404).json({ error: 'List not found' });
-  
-  const entries = query(`
+
+  const entries = await queryAsync(`
     SELECT e.*, p.FullName as MatchedPersonName, p.BadgeNumber as MatchedBadge,
            t.TestNumber, t.TestDate as TestedDate
     FROM RandomTestEntry e
@@ -6734,13 +6751,13 @@ app.get('/api/random-lists/:listId', (req, res) => {
     WHERE e.ListID = ?
     ORDER BY e.EntryID
   `, [req.params.listId]);
-  
+
   res.json({ list, entries });
 });
 
 // Get entries for a specific list
-app.get('/api/random-lists/:listId/entries', (req, res) => {
-  const entries = query(`
+app.get('/api/random-lists/:listId/entries', async (req, res) => {
+  const entries = await queryAsync(`
     SELECT e.*, p.FullName as MatchedPersonName, p.BadgeNumber as MatchedBadge,
            t.TestNumber, t.TestDate as TestedDate
     FROM RandomTestEntry e
@@ -6749,15 +6766,15 @@ app.get('/api/random-lists/:listId/entries', (req, res) => {
     WHERE e.ListID = ?
     ORDER BY e.EntryID
   `, [req.params.listId]);
-  
+
   res.json(entries);
 });
 
 // Get today's pending random tests (combined day/night)
-app.get('/api/random-lists/today/pending', (req, res) => {
+app.get('/api/random-lists/today/pending', async (req, res) => {
   const today = siteToday();
-  
-  const entries = query(`
+
+  const entries = await queryAsync(`
     SELECT e.*, l.Shift, l.ListDate, p.FullName as MatchedPersonName
     FROM RandomTestEntry e
     JOIN RandomTestList l ON e.ListID = l.ListID
@@ -6765,86 +6782,86 @@ app.get('/api/random-lists/today/pending', (req, res) => {
     WHERE l.ListDate = ? AND e.Status = 'Pending'
     ORDER BY l.Shift, e.EmployeeName
   `, [today]);
-  
+
   res.json(entries);
 });
 
 // Add manual entry to a list
-app.post('/api/random-lists/:listId/entries', (req, res) => {
+app.post('/api/random-lists/:listId/entries', async (req, res) => {
   const { employeeNumber, employeeName, department, position } = req.body;
-  
+
   if (!employeeName) return res.status(400).json({ error: 'employeeName is required' });
-  
-  const list = queryOne('SELECT * FROM RandomTestList WHERE ListID = ?', [req.params.listId]);
+
+  const list = await queryOneAsync('SELECT * FROM RandomTestList WHERE ListID = ?', [req.params.listId]);
   if (!list) return res.status(404).json({ error: 'List not found' });
-  
+
   // Try to match with existing person
   let matchedPersonId = null;
   if (employeeNumber) {
-    const person = queryOne('SELECT PersonID FROM Person WHERE BadgeNumber = ?', [employeeNumber]);
+    const person = await queryOneAsync('SELECT PersonID FROM Person WHERE BadgeNumber = ?', [employeeNumber]);
     if (person) matchedPersonId = person.PersonID;
   }
   if (!matchedPersonId) {
-    const person = queryOne('SELECT PersonID FROM Person WHERE FullName LIKE ?', [`%${employeeName}%`]);
+    const person = await queryOneAsync('SELECT PersonID FROM Person WHERE FullName LIKE ?', [`%${employeeName}%`]);
     if (person) matchedPersonId = person.PersonID;
   }
-  
-  const result = run(`
+
+  const result = await runAsync(`
     INSERT INTO RandomTestEntry (ListID, EmployeeNumber, EmployeeName, Department, Position, MatchedPersonID, ManualEntry)
     VALUES (?, ?, ?, ?, ?, ?, 1)
   `, [req.params.listId, employeeNumber, employeeName, department, position, matchedPersonId]);
-  
+
   res.json({ id: result.lastInsertRowid, message: 'Entry added' });
 });
 
 // Create a new empty list (for manual entry only)
-app.post('/api/random-lists', (req, res) => {
+app.post('/api/random-lists', async (req, res) => {
   const { listDate, shift, notes } = req.body;
-  
+
   if (!listDate || !shift) return res.status(400).json({ error: 'listDate and shift are required' });
-  
-  const result = run(`
+
+  const result = await runAsync(`
     INSERT INTO RandomTestList (ListDate, Shift, Notes, ImportedBy)
     VALUES (?, ?, ?, ?)
   `, [listDate, shift, notes, null]);
-  
+
   res.json({ id: result.lastInsertRowid, message: 'List created' });
 });
 
 // Update entry status
-app.put('/api/random-entries/:entryId/status', (req, res) => {
+app.put('/api/random-entries/:entryId/status', async (req, res) => {
   const { status, statusNote, testId } = req.body;
   // status: 'Pending', 'Tested', 'Not Available', 'Deferred', 'Cancelled'
-  
-  const entry = queryOne('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
+
+  const entry = await queryOneAsync('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
   if (!entry) return res.status(404).json({ error: 'Entry not found' });
-  
-  run(`
-    UPDATE RandomTestEntry 
+
+  await runAsync(`
+    UPDATE RandomTestEntry
     SET Status = ?, StatusNote = ?, TestID = ?, StatusUpdatedAt = CURRENT_TIMESTAMP, StatusUpdatedBy = ?
     WHERE EntryID = ?
   `, [status, statusNote, testId || null, null, req.params.entryId]);
-  
+
   res.json({ message: 'Entry status updated' });
 });
 
 // Delete an entry
-app.delete('/api/random-entries/:entryId', (req, res) => {
-  const entry = queryOne('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
+app.delete('/api/random-entries/:entryId', async (req, res) => {
+  const entry = await queryOneAsync('SELECT * FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
   if (!entry) return res.status(404).json({ error: 'Entry not found' });
-  
-  run('DELETE FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
+
+  await runAsync('DELETE FROM RandomTestEntry WHERE EntryID = ?', [req.params.entryId]);
   res.json({ message: 'Entry deleted' });
 });
 
 // Delete a list and all its entries
-app.delete('/api/random-lists/:listId', (req, res) => {
-  const list = queryOne('SELECT * FROM RandomTestList WHERE ListID = ?', [req.params.listId]);
+app.delete('/api/random-lists/:listId', async (req, res) => {
+  const list = await queryOneAsync('SELECT * FROM RandomTestList WHERE ListID = ?', [req.params.listId]);
   if (!list) return res.status(404).json({ error: 'List not found' });
-  
-  run('DELETE FROM RandomTestEntry WHERE ListID = ?', [req.params.listId]);
-  run('DELETE FROM RandomTestList WHERE ListID = ?', [req.params.listId]);
-  
+
+  await runAsync('DELETE FROM RandomTestEntry WHERE ListID = ?', [req.params.listId]);
+  await runAsync('DELETE FROM RandomTestList WHERE ListID = ?', [req.params.listId]);
+
   res.json({ message: 'List and entries deleted' });
 });
 
@@ -6855,19 +6872,19 @@ app.delete('/api/random-lists/:listId', (req, res) => {
 // Import employers from Excel file (AOD Tracker V2.xlsx Data tab)
 app.post('/api/employers/import-excel', pdfUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  
+
   try {
     const workbook = XLSX.readFile(req.file.path);
     const sheetName = req.body.sheet || 'Data';
     const ws = workbook.Sheets[sheetName];
-    
+
     if (!ws) {
       unlinkSync(req.file.path);
       return res.status(400).json({ error: `Sheet "${sheetName}" not found`, sheets: workbook.SheetNames });
     }
-    
+
     const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
-    
+
     // Extract unique employer names from column E (index 4)
     const employerNames = new Set();
     data.slice(1).forEach(row => {
@@ -6875,24 +6892,24 @@ app.post('/api/employers/import-excel', pdfUpload.single('file'), async (req, re
         employerNames.add(row[4].trim());
       }
     });
-    
+
     // Import each employer with classification
     const imported = [];
     const skipped = [];
-    
+
     for (const name of employerNames) {
-      const existing = queryOne('SELECT * FROM Employer WHERE LOWER(CompanyName) = LOWER(?)', [name]);
+      const existing = await queryOneAsync('SELECT * FROM Employer WHERE LOWER(CompanyName) = LOWER(?)', [name]);
       if (existing) {
         skipped.push({ name, reason: 'Already exists' });
       } else {
-        const category = classifyEmployer(name);
-        run(`INSERT INTO Employer (CompanyName, Category, IsActive) VALUES (?, ?, 1)`, [name, category]);
+        const category = await classifyEmployer(name);
+        await runAsync(`INSERT INTO Employer (CompanyName, Category, IsActive) VALUES (?, ?, 1)`, [name, category]);
         imported.push({ name, category });
       }
     }
-    
+
     unlinkSync(req.file.path);
-    
+
     res.json({
       message: `Imported ${imported.length} employers, skipped ${skipped.length}`,
       imported,
@@ -6905,31 +6922,31 @@ app.post('/api/employers/import-excel', pdfUpload.single('file'), async (req, re
 });
 
 // Bulk import employers from JSON array
-app.post('/api/employers/bulk-import', (req, res) => {
+app.post('/api/employers/bulk-import', async (req, res) => {
   const { employers } = req.body; // Array of employer names
-  
+
   if (!employers || !Array.isArray(employers)) {
     return res.status(400).json({ error: 'employers array required' });
   }
-  
+
   const imported = [];
   const skipped = [];
-  
+
   for (const name of employers) {
     if (!name || typeof name !== 'string') continue;
-    
+
     const trimmed = name.trim();
-    const existing = queryOne('SELECT * FROM Employer WHERE LOWER(CompanyName) = LOWER(?)', [trimmed]);
-    
+    const existing = await queryOneAsync('SELECT * FROM Employer WHERE LOWER(CompanyName) = LOWER(?)', [trimmed]);
+
     if (existing) {
       skipped.push({ name: trimmed, reason: 'Already exists', category: existing.Category });
     } else {
-      const category = classifyEmployer(trimmed);
-      run(`INSERT INTO Employer (CompanyName, Category, IsActive) VALUES (?, ?, 1)`, [trimmed, category]);
+      const category = await classifyEmployer(trimmed);
+      await runAsync(`INSERT INTO Employer (CompanyName, Category, IsActive) VALUES (?, ?, 1)`, [trimmed, category]);
       imported.push({ name: trimmed, category });
     }
   }
-  
+
   res.json({
     message: `Imported ${imported.length} employers, skipped ${skipped.length}`,
     imported,
@@ -6939,32 +6956,32 @@ app.post('/api/employers/bulk-import', (req, res) => {
 
 
 // Update employer category
-app.put('/api/employers/:id/category', (req, res) => {
+app.put('/api/employers/:id/category', async (req, res) => {
   const { category } = req.body;
-  const categories = getEmployerCategories();
-  
+  const categories = await getEmployerCategories();
+
   if (!categories.includes(category)) {
     return res.status(400).json({ error: `Category must be one of: ${categories.join(', ')}` });
   }
-  
-  run('UPDATE Employer SET Category = ?, UpdatedAt = CURRENT_TIMESTAMP WHERE EmployerID = ?', 
+
+  await runAsync('UPDATE Employer SET Category = ?, UpdatedAt = CURRENT_TIMESTAMP WHERE EmployerID = ?',
     [category, req.params.id]);
   res.json({ message: 'Category updated' });
 });
 
 // Reclassify all employers based on SCJV patterns
-app.post('/api/employers/reclassify', (req, res) => {
-  const employers = query('SELECT * FROM Employer');
+app.post('/api/employers/reclassify', async (req, res) => {
+  const employers = await queryAsync('SELECT * FROM Employer');
   let updated = 0;
-  
+
   for (const emp of employers) {
-    const newCategory = classifyEmployer(emp.CompanyName);
+    const newCategory = await classifyEmployer(emp.CompanyName);
     if (newCategory !== emp.Category) {
-      run('UPDATE Employer SET Category = ? WHERE EmployerID = ?', [newCategory, emp.EmployerID]);
+      await runAsync('UPDATE Employer SET Category = ? WHERE EmployerID = ?', [newCategory, emp.EmployerID]);
       updated++;
     }
   }
-  
+
   res.json({ message: `Reclassified ${updated} employers`, total: employers.length });
 });
 
@@ -6985,17 +7002,17 @@ app.post('/api/admin/verify', (req, res) => {
 });
 
 // Public app config (no auth needed — employee label, etc.)
-app.get('/api/app-config', (req, res) => {
+app.get('/api/app-config', async (req, res) => {
   try {
-    const empLabel = queryOne("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'employee_label'");
+    const empLabel = await queryOneAsync("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'employee_label'");
     res.json({ employeeLabel: empLabel?.ConfigValue || 'Employees' });
   } catch { res.json({ employeeLabel: 'Employees' }); }
 });
 
 // Get system settings (adminAuth required)
-app.get('/api/admin/settings', adminAuth, (req, res) => {
+app.get('/api/admin/settings', adminAuth, async (req, res) => {
   try {
-    const settings = query('SELECT * FROM SystemConfig ORDER BY ConfigKey');
+    const settings = await queryAsync('SELECT * FROM SystemConfig ORDER BY ConfigKey');
     res.json(settings);
   } catch (err) {
     logger.error('Failed to get system settings', { error: err.message });
@@ -7004,19 +7021,19 @@ app.get('/api/admin/settings', adminAuth, (req, res) => {
 });
 
 // Update system setting
-app.put('/api/admin/settings/:key', adminAuth, (req, res) => {
+app.put('/api/admin/settings/:key', adminAuth, async (req, res) => {
   const { value } = req.body;
   const key = req.params.key;
-  
-  const existing = queryOne('SELECT * FROM SystemConfig WHERE ConfigKey = ?', [key]);
+
+  const existing = await queryOneAsync('SELECT * FROM SystemConfig WHERE ConfigKey = ?', [key]);
   if (existing) {
-    run('UPDATE SystemConfig SET ConfigValue = ?, UpdatedAt = CURRENT_TIMESTAMP WHERE ConfigKey = ?', [value, key]);
+    await runAsync('UPDATE SystemConfig SET ConfigValue = ?, UpdatedAt = CURRENT_TIMESTAMP WHERE ConfigKey = ?', [value, key]);
   } else {
-    run('INSERT INTO SystemConfig (ConfigKey, ConfigValue) VALUES (?, ?)', [key, value]);
+    await runAsync('INSERT INTO SystemConfig (ConfigKey, ConfigValue) VALUES (?, ?)', [key, value]);
   }
-  
+
   logger.info('System setting updated', { key, value });
-  logAudit(null, 'UPDATE', 'SystemConfig', key, `Setting updated: ${key} = ${value}`);
+  await logAudit(null, 'UPDATE', 'SystemConfig', key, `Setting updated: ${key} = ${value}`);
   res.json({ message: 'Setting updated', key, value });
 });
 
@@ -7051,8 +7068,8 @@ app.put('/api/admin/backup-config', adminAuth, (req, res) => {
 });
 
 // Get Employee/Contractor classification patterns
-app.get('/api/admin/classification-patterns', adminAuth, (req, res) => {
-  const patterns = queryOne("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'EMPLOYEE_PATTERNS'");
+app.get('/api/admin/classification-patterns', adminAuth, async (req, res) => {
+  const patterns = await queryOneAsync("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'EMPLOYEE_PATTERNS'");
   res.json({
     patterns: patterns?.ConfigValue ? JSON.parse(patterns.ConfigValue) : ['saipem', 'clough', 'scjv'],
     description: 'Company names containing these patterns (case-insensitive) are classified as "Employee". Others are "Contractor".'
@@ -7060,21 +7077,21 @@ app.get('/api/admin/classification-patterns', adminAuth, (req, res) => {
 });
 
 // Update Employee/Contractor classification patterns
-app.put('/api/admin/classification-patterns', adminAuth, (req, res) => {
+app.put('/api/admin/classification-patterns', adminAuth, async (req, res) => {
   const { patterns } = req.body;
   if (!Array.isArray(patterns)) {
     return res.status(400).json({ error: 'Patterns must be an array' });
   }
-  
-  const existing = queryOne("SELECT * FROM SystemConfig WHERE ConfigKey = 'EMPLOYEE_PATTERNS'");
+
+  const existing = await queryOneAsync("SELECT * FROM SystemConfig WHERE ConfigKey = 'EMPLOYEE_PATTERNS'");
   if (existing) {
-    run("UPDATE SystemConfig SET ConfigValue = ?, UpdatedAt = CURRENT_TIMESTAMP WHERE ConfigKey = 'EMPLOYEE_PATTERNS'", 
+    await runAsync("UPDATE SystemConfig SET ConfigValue = ?, UpdatedAt = CURRENT_TIMESTAMP WHERE ConfigKey = 'EMPLOYEE_PATTERNS'",
       [JSON.stringify(patterns)]);
   } else {
-    run("INSERT INTO SystemConfig (ConfigKey, ConfigValue, Description) VALUES ('EMPLOYEE_PATTERNS', ?, 'Patterns for Employee classification')", 
+    await runAsync("INSERT INTO SystemConfig (ConfigKey, ConfigValue, Description) VALUES ('EMPLOYEE_PATTERNS', ?, 'Patterns for Employee classification')",
       [JSON.stringify(patterns)]);
   }
-  
+
   logger.info('Classification patterns updated', { patterns });
   res.json({ message: 'Patterns updated', patterns });
 });
@@ -7091,7 +7108,7 @@ async function fireEmailRules(trigger, testId) {
     const rules = getEmailRules();
     if (!rules.length) return;
     // Load current test state
-    const test = queryOne(`
+    const test = await queryOneAsync(`
       SELECT t.*, p.FullName as PersonName, p.BadgeNumber, p.EmployeeNumber,
              e.CompanyName as EmployerName, tt.Name as TestTypeName, c.Name as ClinicianName
       FROM AODTest t
@@ -7135,8 +7152,8 @@ async function fireEmailRules(trigger, testId) {
 
     // Fallback default notification for non-negative AOD results
     if (trigger === 'non-negative' && test.IsNonNegative) {
-      const notifyDefault = (queryOne("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'NOTIFY_NON_NEGATIVE'")?.ConfigValue || 'false').toLowerCase() === 'true';
-      const defaultEmail = queryOne("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'DEFAULT_NOTIFICATION_EMAIL'")?.ConfigValue;
+      const notifyDefault = ((await queryOneAsync("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'NOTIFY_NON_NEGATIVE'"))?.ConfigValue || 'false').toLowerCase() === 'true';
+      const defaultEmail = (await queryOneAsync("SELECT ConfigValue FROM SystemConfig WHERE ConfigKey = 'DEFAULT_NOTIFICATION_EMAIL'"))?.ConfigValue;
       if (notifyDefault && defaultEmail && !rules.some(r => r.enabled && r.trigger === trigger)) {
         const subject = `AOD non-negative result - ${test.TestNumber || ''} - ${test.PersonName || ''}`;
         sendTestEmail({
@@ -7260,12 +7277,12 @@ app.post('/api/tests/:id/send-email', async (req, res) => {
 });
 
 // Get audit logs
-app.get('/api/admin/audit-logs', adminAuth, (req, res) => {
+app.get('/api/admin/audit-logs', adminAuth, async (req, res) => {
   const { limit = 100, offset = 0, recordType, action } = req.query;
-  
+
   let sql = 'SELECT * FROM AuditLog WHERE 1=1';
   const params = [];
-  
+
   if (recordType) {
     sql += ' AND RecordType = ?';
     params.push(recordType);
@@ -7274,13 +7291,13 @@ app.get('/api/admin/audit-logs', adminAuth, (req, res) => {
     sql += ' AND Action = ?';
     params.push(action);
   }
-  
+
   sql += ' ORDER BY Timestamp DESC LIMIT ? OFFSET ?';
   params.push(parseInt(limit), parseInt(offset));
-  
-  const logs = query(sql, params);
-  const total = queryOne('SELECT COUNT(*) as count FROM AuditLog')?.count || 0;
-  
+
+  const logs = await queryAsync(sql, params);
+  const total = (await queryOneAsync('SELECT COUNT(*) as count FROM AuditLog'))?.count || 0;
+
   res.json({ logs, total, limit: parseInt(limit), offset: parseInt(offset) });
 });
 
@@ -7334,18 +7351,18 @@ app.get('/api/admin/log-dates', adminAuth, (req, res) => {
 });
 
 // Database statistics
-app.get('/api/admin/stats', adminAuth, (req, res) => {
-  const categories = getEmployerCategories();
+app.get('/api/admin/stats', adminAuth, async (req, res) => {
+  const categories = await getEmployerCategories();
   const stats = {
-    tests: queryOne('SELECT COUNT(*) as count FROM AODTest')?.count || 0,
-    persons: queryOne('SELECT COUNT(*) as count FROM Person')?.count || 0,
-    employers: queryOne('SELECT COUNT(*) as count FROM Employer')?.count || 0,
-    employeeEmployers: queryOne(`SELECT COUNT(*) as count FROM Employer WHERE Category = ?`, [categories[0]])?.count || 0,
-    contractorEmployers: queryOne(`SELECT COUNT(*) as count FROM Employer WHERE Category = ?`, [categories[1]])?.count || 0,
-    pendingTests: queryOne("SELECT COUNT(*) as count FROM AODTest WHERE TestStatus = 'Pending Lab'")?.count || 0,
-    attachments: queryOne('SELECT COUNT(*) as count FROM Attachment')?.count || 0,
-    auditLogs: queryOne('SELECT COUNT(*) as count FROM AuditLog')?.count || 0,
-    patientEvents: queryOne('SELECT COUNT(*) as count FROM PatientEvent')?.count || 0
+    tests: (await queryOneAsync('SELECT COUNT(*) as count FROM AODTest'))?.count || 0,
+    persons: (await queryOneAsync('SELECT COUNT(*) as count FROM Person'))?.count || 0,
+    employers: (await queryOneAsync('SELECT COUNT(*) as count FROM Employer'))?.count || 0,
+    employeeEmployers: (await queryOneAsync(`SELECT COUNT(*) as count FROM Employer WHERE Category = ?`, [categories[0]]))?.count || 0,
+    contractorEmployers: (await queryOneAsync(`SELECT COUNT(*) as count FROM Employer WHERE Category = ?`, [categories[1]]))?.count || 0,
+    pendingTests: (await queryOneAsync("SELECT COUNT(*) as count FROM AODTest WHERE TestStatus = 'Pending Lab'"))?.count || 0,
+    attachments: (await queryOneAsync('SELECT COUNT(*) as count FROM Attachment'))?.count || 0,
+    auditLogs: (await queryOneAsync('SELECT COUNT(*) as count FROM AuditLog'))?.count || 0,
+    patientEvents: (await queryOneAsync('SELECT COUNT(*) as count FROM PatientEvent'))?.count || 0
   };
   res.json(stats);
 });
@@ -7364,7 +7381,7 @@ if (SERVE_FRONTEND) {
 // DNA / ATTENDANCE RECORDS
 // ============================================
 
-app.get('/api/attendance', (req, res) => {
+app.get('/api/attendance', async (req, res) => {
   const { dateFrom, dateTo, personId } = req.query;
   let sql = `
     SELECT a.*, p.FullName as PersonName, p.BadgeNumber, p.EmployeeNumber,
@@ -7380,17 +7397,17 @@ app.get('/api/attendance', (req, res) => {
   if (dateTo)    { sql += ' AND a.ScheduledDate <= ?'; params.push(dateTo); }
   if (personId)  { sql += ' AND a.PersonID = ?';       params.push(personId); }
   sql += ' ORDER BY a.RecordedAt DESC, a.ScheduledDate DESC';
-  try { res.json(query(sql, params)); }
+  try { res.json(await queryAsync(sql, params)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/attendance', (req, res) => {
+app.post('/api/attendance', async (req, res) => {
   const { personId, personName, scheduledDate, scheduledTime, reasonCategory, reason,
           testTypeId, randomEntryId, notes, followUpRequired } = req.body;
   if (!scheduledDate) return res.status(400).json({ error: 'scheduledDate required' });
   try {
     const now = new Date().toISOString();
-    const r = run(`
+    const r = await runAsync(`
       INSERT INTO AttendanceRecord
         (PersonID, ScheduledDate, ScheduledTime, ReasonCategory, Reason, TestTypeID,
          RandomEntryID, Notes, FollowUpRequired, Status, RecordedAt, CreatedAt)
@@ -7401,24 +7418,24 @@ app.post('/api/attendance', (req, res) => {
 
     // If linked to a random entry, mark that entry as DNA
     if (randomEntryId) {
-      run(`UPDATE RandomTestEntry SET Status='DNA', StatusNote=?, StatusUpdatedAt=? WHERE EntryID=?`,
+      await runAsync(`UPDATE RandomTestEntry SET Status='DNA', StatusNote=?, StatusUpdatedAt=? WHERE EntryID=?`,
         [reason || 'Did not attend', now, randomEntryId]);
     }
     // If linked to a scheduled test, mark it DNA
     const schedId = req.body.scheduleId;
     if (schedId) {
-      run(`UPDATE ScheduledTest SET Status='DNA', Notes=? WHERE ScheduleID=?`, [reason || 'DNA', schedId]);
+      await runAsync(`UPDATE ScheduledTest SET Status='DNA', Notes=? WHERE ScheduleID=?`, [reason || 'DNA', schedId]);
     }
-    logAudit(null, 'CREATE', 'AttendanceRecord', r.lastInsertRowid,
+    await logAudit(null, 'CREATE', 'AttendanceRecord', r.lastInsertRowid,
       `DNA recorded for ${personName || personId} on ${scheduledDate}`);
     res.json({ id: r.lastInsertRowid, message: 'DNA recorded' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.put('/api/attendance/:id', (req, res) => {
+app.put('/api/attendance/:id', async (req, res) => {
   const { reasonCategory, reason, notes, followUpRequired, followUpNotes, status } = req.body;
   try {
-    run(`UPDATE AttendanceRecord SET ReasonCategory=?,Reason=?,Notes=?,
+    await runAsync(`UPDATE AttendanceRecord SET ReasonCategory=?,Reason=?,Notes=?,
          FollowUpRequired=?,FollowUpNotes=?,Status=? WHERE AttendanceID=?`,
       [reasonCategory || null, reason || null, notes || null,
        followUpRequired ? 1 : 0, followUpNotes || null, status || 'Did Not Attend', req.params.id]);
@@ -7426,8 +7443,8 @@ app.put('/api/attendance/:id', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.delete('/api/attendance/:id', (req, res) => {
-  try { run('DELETE FROM AttendanceRecord WHERE AttendanceID=?', [req.params.id]); res.json({ message: 'Deleted' }); }
+app.delete('/api/attendance/:id', async (req, res) => {
+  try { await runAsync('DELETE FROM AttendanceRecord WHERE AttendanceID=?', [req.params.id]); res.json({ message: 'Deleted' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -7435,7 +7452,7 @@ app.delete('/api/attendance/:id', (req, res) => {
 // PENDING MEDICALS
 // ============================================
 
-app.get('/api/pending-medicals', (req, res) => {
+app.get('/api/pending-medicals', async (req, res) => {
   const { status } = req.query;
   let sql = `
     SELECT m.*, p.FullName as PersonName2, p.BadgeNumber, e.CompanyName as EmployerName
@@ -7447,15 +7464,15 @@ app.get('/api/pending-medicals', (req, res) => {
   const params = [];
   if (status) { sql += ' AND m.Status = ?'; params.push(status); }
   sql += ' ORDER BY m.DueDate ASC, m.Priority DESC';
-  try { res.json(query(sql, params)); }
+  try { res.json(await queryAsync(sql, params)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/pending-medicals', (req, res) => {
+app.post('/api/pending-medicals', async (req, res) => {
   const { personId, personName, medicalType, dueDate, scheduledDate, priority, notes } = req.body;
   if (!medicalType) return res.status(400).json({ error: 'medicalType required' });
   try {
-    const r = run(`INSERT INTO PendingMedical (PersonID,PersonName,MedicalType,DueDate,ScheduledDate,Priority,Notes)
+    const r = await runAsync(`INSERT INTO PendingMedical (PersonID,PersonName,MedicalType,DueDate,ScheduledDate,Priority,Notes)
                    VALUES (?,?,?,?,?,?,?)`,
       [personId || null, personName || null, medicalType, dueDate || null,
        scheduledDate || null, priority || 'Normal', notes || null]);
@@ -7463,10 +7480,10 @@ app.post('/api/pending-medicals', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.put('/api/pending-medicals/:id', (req, res) => {
+app.put('/api/pending-medicals/:id', async (req, res) => {
   const { medicalType, dueDate, scheduledDate, priority, notes, status, completedDate } = req.body;
   try {
-    run(`UPDATE PendingMedical SET MedicalType=?,DueDate=?,ScheduledDate=?,Priority=?,Notes=?,
+    await runAsync(`UPDATE PendingMedical SET MedicalType=?,DueDate=?,ScheduledDate=?,Priority=?,Notes=?,
          Status=?,CompletedDate=? WHERE MedicalID=?`,
       [medicalType, dueDate || null, scheduledDate || null, priority || 'Normal',
        notes || null, status || 'Pending', completedDate || null, req.params.id]);
@@ -7474,8 +7491,8 @@ app.put('/api/pending-medicals/:id', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.delete('/api/pending-medicals/:id', (req, res) => {
-  try { run('DELETE FROM PendingMedical WHERE MedicalID=?', [req.params.id]); res.json({ message: 'Deleted' }); }
+app.delete('/api/pending-medicals/:id', async (req, res) => {
+  try { await runAsync('DELETE FROM PendingMedical WHERE MedicalID=?', [req.params.id]); res.json({ message: 'Deleted' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -7484,10 +7501,10 @@ app.delete('/api/pending-medicals/:id', (req, res) => {
 // ============================================
 
 // Get appointments by date range
-app.get('/api/review-appointments', (req, res) => {
+app.get('/api/review-appointments', async (req, res) => {
   const { dateFrom, dateTo, status, personId } = req.query;
   let sql = `
-    SELECT ra.*, 
+    SELECT ra.*,
            COALESCE(p.FullName, ra.PatientName) as FullName,
            p.BadgeNumber, p.EmployeeNumber,
            e.CompanyName as EmployerName, e.EmployerID
@@ -7497,28 +7514,28 @@ app.get('/api/review-appointments', (req, res) => {
     WHERE 1=1
   `;
   const params = [];
-  
+
   if (dateFrom) { sql += ' AND ra.AppointmentDate >= ?'; params.push(dateFrom); }
   if (dateTo) { sql += ' AND ra.AppointmentDate <= ?'; params.push(dateTo); }
   if (status) { sql += ' AND ra.Status = ?'; params.push(status); }
   else { sql += " AND ra.Status != 'Cancelled'"; }
   if (personId) { sql += ' AND ra.PersonID = ?'; params.push(personId); }
-  
+
   sql += ' ORDER BY ra.AppointmentDate, ra.TimeSlot, COALESCE(p.FullName, ra.PatientName)';
-  
-  try { res.json(query(sql, params)); }
+
+  try { res.json(await queryAsync(sql, params)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Get upcoming reviews for dashboard (next 7 days by default)
-app.get('/api/review-appointments/upcoming', (req, res) => {
+app.get('/api/review-appointments/upcoming', async (req, res) => {
   const { days = 7, date } = req.query;
   const targetDate = date || siteToday();
   const endDate = siteToday(parseInt(days) || 7);
-  
+
   try {
-    const appointments = query(`
-      SELECT ra.*, 
+    const appointments = await queryAsync(`
+      SELECT ra.*,
              COALESCE(p.FullName, ra.PatientName) as FullName,
              p.BadgeNumber, p.EmployeeNumber,
              e.CompanyName as EmployerName, e.EmployerID
@@ -7534,9 +7551,9 @@ app.get('/api/review-appointments/upcoming', (req, res) => {
 });
 
 // Get single appointment
-app.get('/api/review-appointments/:id', (req, res) => {
-  const apt = queryOne(`
-    SELECT ra.*, 
+app.get('/api/review-appointments/:id', async (req, res) => {
+  const apt = await queryOneAsync(`
+    SELECT ra.*,
            COALESCE(p.FullName, ra.PatientName) as FullName,
            p.BadgeNumber, p.EmployeeNumber,
            e.CompanyName as EmployerName
@@ -7550,7 +7567,7 @@ app.get('/api/review-appointments/:id', (req, res) => {
 });
 
 // Create new appointment
-app.post('/api/review-appointments', (req, res) => {
+app.post('/api/review-appointments', async (req, res) => {
   const { personId, patientName, appointmentDate, timeSlot, comment, showCommentOnDashboard, status } = req.body;
   if (!appointmentDate) {
     return res.status(400).json({ error: 'appointmentDate is required' });
@@ -7559,20 +7576,20 @@ app.post('/api/review-appointments', (req, res) => {
     return res.status(400).json({ error: 'Either personId or patientName is required' });
   }
   try {
-    const r = run(`INSERT INTO ReviewAppointment 
+    const r = await runAsync(`INSERT INTO ReviewAppointment
       (PersonID, PatientName, AppointmentDate, TimeSlot, Comment, ShowCommentOnDashboard, Status, CreatedAt, UpdatedAt)
       VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [personId || null, patientName || null, appointmentDate, timeSlot || null, comment || null, 
+      [personId || null, patientName || null, appointmentDate, timeSlot || null, comment || null,
        showCommentOnDashboard !== false ? 1 : 0, status || 'Scheduled']);
     res.json({ id: r.lastInsertRowid, message: 'Appointment created' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Update appointment
-app.put('/api/review-appointments/:id', (req, res) => {
+app.put('/api/review-appointments/:id', async (req, res) => {
   const { personId, patientName, appointmentDate, timeSlot, comment, showCommentOnDashboard, status } = req.body;
   try {
-    run(`UPDATE ReviewAppointment SET
+    await runAsync(`UPDATE ReviewAppointment SET
       PersonID = COALESCE(?, PersonID),
       PatientName = COALESCE(?, PatientName),
       AppointmentDate = COALESCE(?, AppointmentDate),
@@ -7582,16 +7599,16 @@ app.put('/api/review-appointments/:id', (req, res) => {
       Status = COALESCE(?, Status),
       UpdatedAt = CURRENT_TIMESTAMP
       WHERE AppointmentID = ?`,
-      [personId, patientName, appointmentDate, timeSlot || null, comment || null, 
+      [personId, patientName, appointmentDate, timeSlot || null, comment || null,
        showCommentOnDashboard !== false ? 1 : 0, status, req.params.id]);
     res.json({ message: 'Appointment updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Delete appointment
-app.delete('/api/review-appointments/:id', (req, res) => {
+app.delete('/api/review-appointments/:id', async (req, res) => {
   try {
-    run('DELETE FROM ReviewAppointment WHERE AppointmentID = ?', [req.params.id]);
+    await runAsync('DELETE FROM ReviewAppointment WHERE AppointmentID = ?', [req.params.id]);
     res.json({ message: 'Appointment deleted' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -7600,7 +7617,7 @@ app.delete('/api/review-appointments/:id', (req, res) => {
 // SCHEDULE MATCH â€” find pending scheduled tests AND imported entries for a person / test type / employer / date
 // ============================================
 
-app.get('/api/schedule/match', (req, res) => {
+app.get('/api/schedule/match', async (req, res) => {
   try {
     const { personId, donorName, testTypeId, employerId, testDate } = req.query;
     if (!donorName && !personId && !testDate) return res.json({ scheduledMatch: null, importedMatch: null });
@@ -7637,7 +7654,7 @@ app.get('/api/schedule/match', (req, res) => {
     if (testDate) { schedSql += ' AND st.ScheduledDate = ?'; schedParams.push(testDate); }
 
     schedSql += ' ORDER BY st.ScheduledDate DESC LIMIT 1';
-    const schedMatch = queryOne(schedSql, schedParams);
+    const schedMatch = await queryOneAsync(schedSql, schedParams);
     if (schedMatch) {
       results.scheduledMatch = schedMatch;
       results.hasMatch = true;
@@ -7684,7 +7701,7 @@ app.get('/api/schedule/match', (req, res) => {
     }
 
     importSql += ' ORDER BY l.ListDate DESC LIMIT 1';
-    const importMatch = queryOne(importSql, importParams);
+    const importMatch = await queryOneAsync(importSql, importParams);
     if (importMatch) {
       results.importedMatch = importMatch;
       results.hasMatch = true;
@@ -7698,12 +7715,12 @@ app.get('/api/schedule/match', (req, res) => {
 // MANUAL SCHEDULED TEST CREATION
 // ============================================
 
-app.post('/api/schedule', (req, res) => {
+app.post('/api/schedule', async (req, res) => {
   const { personId, scheduledDate, scheduledTime, testTypeId, notes } = req.body;
   if (!personId || !scheduledDate) return res.status(400).json({ error: 'personId and scheduledDate required' });
   try {
-    const testNumber = generateTestNumber();
-    const r = run(`INSERT INTO ScheduledTest (PersonID, ScheduledDate, ScheduledTime, TestTypeID, Notes, Status, TestNumber)
+    const testNumber = await generateTestNumber();
+    const r = await runAsync(`INSERT INTO ScheduledTest (PersonID, ScheduledDate, ScheduledTime, TestTypeID, Notes, Status, TestNumber)
                    VALUES (?,?,?,?,?,'Scheduled',?)`,
       [personId, scheduledDate, scheduledTime || null, testTypeId || null, notes || null, testNumber]);
     res.json({ id: r.lastInsertRowid, testNumber, message: 'Scheduled' });
@@ -7714,17 +7731,17 @@ app.post('/api/schedule', (req, res) => {
 // PERSON SIMPLE CSV IMPORT (Name + Employer + optional DOB)
 // ============================================
 
-app.post('/api/persons/import/simple', (req, res) => {
+app.post('/api/persons/import/simple', async (req, res) => {
   const { rows } = req.body;
   if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'No rows provided' });
 
-  const employers = query('SELECT EmployerID, CompanyName FROM Employer');
+  const employers = await queryAsync('SELECT EmployerID, CompanyName FROM Employer');
 
   let created = 0, updated = 0, skipped = 0;
   const errors = [];
   const warnings = [];
 
-  rows.forEach((row, idx) => {
+  await Promise.all(rows.map(async (row, idx) => {
     // Accept Name or FullName column
     const fullName = (row.Name || row.FullName || row['Full Name'] || '').trim();
     if (!fullName) { errors.push({ row: idx + 1, error: 'Missing Name' }); skipped++; return; }
@@ -7742,7 +7759,7 @@ app.post('/api/persons/import/simple', (req, res) => {
       } else {
         // Employer not found â€” create it and add to local list
         try {
-          const r = run('INSERT INTO Employer (CompanyName, IsActive) VALUES (?, 1)', [employerRaw]);
+          const r = await runAsync('INSERT INTO Employer (CompanyName, IsActive) VALUES (?, 1)', [employerRaw]);
           employerId = r.lastInsertRowid;
           employers.push({ EmployerID: employerId, CompanyName: employerRaw });
           warnings.push({ row: idx + 1, name: fullName, warning: `New employer created: "${employerRaw}"` });
@@ -7755,8 +7772,8 @@ app.post('/api/persons/import/simple', (req, res) => {
 
     // Deduplication: name+DOB â†’ name alone
     let existing = null;
-    if (dob) existing = queryOne('SELECT PersonID, FullName FROM Person WHERE LOWER(FullName)=LOWER(?) AND DateOfBirth=?', [fullName, dob]);
-    if (!existing) existing = queryOne('SELECT PersonID, FullName FROM Person WHERE LOWER(FullName)=LOWER(?)', [fullName]);
+    if (dob) existing = await queryOneAsync('SELECT PersonID, FullName FROM Person WHERE LOWER(FullName)=LOWER(?) AND DateOfBirth=?', [fullName, dob]);
+    if (!existing) existing = await queryOneAsync('SELECT PersonID, FullName FROM Person WHERE LOWER(FullName)=LOWER(?)', [fullName]);
 
     try {
       if (existing) {
@@ -7766,10 +7783,10 @@ app.post('/api/persons/import/simple', (req, res) => {
         if (employerId !== null) { sets.push('EmployerID=?'); params.push(employerId); }
         if (dob)                 { sets.push('DateOfBirth=?'); params.push(dob); }
         params.push(existing.PersonID);
-        run(`UPDATE Person SET ${sets.join(', ')} WHERE PersonID=?`, params);
+        await runAsync(`UPDATE Person SET ${sets.join(', ')} WHERE PersonID=?`, params);
         updated++;
       } else {
-        run('INSERT INTO Person (FullName, DateOfBirth, EmployerID, IsActive) VALUES (?, ?, ?, 1)',
+        await runAsync('INSERT INTO Person (FullName, DateOfBirth, EmployerID, IsActive) VALUES (?, ?, ?, 1)',
           [fullName, dob, employerId]);
         created++;
       }
@@ -7777,9 +7794,9 @@ app.post('/api/persons/import/simple', (req, res) => {
       errors.push({ row: idx + 1, name: fullName, error: e.message });
       skipped++;
     }
-  });
+  }));
 
-  logAudit(null, 'IMPORT', 'Person', null, `Simple CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
+  await logAudit(null, 'IMPORT', 'Person', null, `Simple CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
   res.json({ created, updated, skipped, errors, warnings, total: rows.length });
 });
 
@@ -7787,9 +7804,9 @@ app.post('/api/persons/import/simple', (req, res) => {
 // EMPLOYERS CSV IMPORT / EXPORT
 // ============================================
 
-app.get('/api/employers/export/csv', (req, res) => {
+app.get('/api/employers/export/csv', async (req, res) => {
   try {
-    const rows = query(`SELECT CompanyName, Category, ContactName, ContactEmail, ContactPhone, Address FROM Employer WHERE MergedIntoEmployerID IS NULL ORDER BY CompanyName`);
+    const rows = await queryAsync(`SELECT CompanyName, Category, ContactName, ContactEmail, ContactPhone, Address FROM Employer WHERE MergedIntoEmployerID IS NULL ORDER BY CompanyName`);
     const headers = ['CompanyName','Category','ContactName','ContactEmail','ContactPhone','Address'];
     const esc = v => { const s = String(v ?? ''); return (s.includes(',') || s.includes('"') || s.includes('\n')) ? `"${s.replace(/"/g,'""')}"` : s; };
     const csv = [headers.join(','), ...rows.map(r => headers.map(h => esc(r[h] ?? '')).join(','))].join('\n');
@@ -7799,30 +7816,30 @@ app.get('/api/employers/export/csv', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/employers/import/csv', (req, res) => {
+app.post('/api/employers/import/csv', async (req, res) => {
   const { rows } = req.body;
   if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'No rows provided' });
   let created = 0, updated = 0, skipped = 0;
   const errors = [];
-  rows.forEach((row, idx) => {
+  await Promise.all(rows.map(async (row, idx) => {
     const name = (row.CompanyName || row.Name || '').trim();
     if (!name) { errors.push({ row: idx+1, error: 'Missing CompanyName' }); skipped++; return; }
-    const existing = queryOne('SELECT EmployerID FROM Employer WHERE LOWER(CompanyName)=LOWER(?)', [name]);
+    const existing = await queryOneAsync('SELECT EmployerID FROM Employer WHERE LOWER(CompanyName)=LOWER(?)', [name]);
     try {
       if (existing) {
-        run(`UPDATE Employer SET Category=COALESCE(?,Category), ContactName=COALESCE(?,ContactName),
+        await runAsync(`UPDATE Employer SET Category=COALESCE(?,Category), ContactName=COALESCE(?,ContactName),
              ContactEmail=COALESCE(?,ContactEmail), ContactPhone=COALESCE(?,ContactPhone),
              Address=COALESCE(?,Address) WHERE EmployerID=?`,
           [row.Category||null, row.ContactName||null, row.ContactEmail||null, row.ContactPhone||null, row.Address||null, existing.EmployerID]);
         updated++;
       } else {
-        run(`INSERT INTO Employer (CompanyName,Category,ContactName,ContactEmail,ContactPhone,Address,IsActive) VALUES (?,?,?,?,?,?,1)`,
+        await runAsync(`INSERT INTO Employer (CompanyName,Category,ContactName,ContactEmail,ContactPhone,Address,IsActive) VALUES (?,?,?,?,?,?,1)`,
           [name, row.Category||null, row.ContactName||null, row.ContactEmail||null, row.ContactPhone||null, row.Address||null]);
         created++;
       }
     } catch(e) { errors.push({ row: idx+1, name, error: e.message }); skipped++; }
-  });
-  logAudit(null,'IMPORT','Employer',null,`CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
+  }));
+  await logAudit(null,'IMPORT','Employer',null,`CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
   res.json({ created, updated, skipped, errors, total: rows.length });
 });
 
@@ -7830,39 +7847,39 @@ app.post('/api/employers/import/csv', (req, res) => {
 // CLINICIANS CSV IMPORT (User-table backed)
 // ============================================
 
-app.post('/api/clinicians/import/csv', (req, res) => {
+app.post('/api/clinicians/import/csv', async (req, res) => {
   const { rows } = req.body;
   if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'No rows provided' });
   let created = 0, updated = 0, skipped = 0;
   const errors = [];
-  const userRoleId = queryOne(`SELECT RoleID FROM Role WHERE LOWER(Name) = 'user'`)?.RoleID || 2;
+  const userRoleId = (await queryOneAsync(`SELECT RoleID FROM Role WHERE LOWER(Name) = 'user'`))?.RoleID || 2;
   const dummyHash = bcrypt.hashSync('changeme1', 10);
-  rows.forEach((row, idx) => {
+  await Promise.all(rows.map(async (row, idx) => {
     const name = (row.Name || '').trim();
     if (!name) { errors.push({ row: idx+1, error: 'Missing Name' }); skipped++; return; }
     const parts = name.split(/\s+/);
     const firstName = parts[0] || '';
     const lastName  = parts.slice(1).join(' ') || '';
     try {
-      const existing = queryOne(`SELECT UserID FROM User WHERE IsClinician=1 AND LOWER(FullName)=LOWER(?)`, [name]);
+      const existing = await queryOneAsync(`SELECT UserID FROM User WHERE IsClinician=1 AND LOWER(FullName)=LOWER(?)`, [name]);
       if (existing) {
-        run(`UPDATE User SET Credentials=COALESCE(?,Credentials), Email=COALESCE(?,Email),
+        await runAsync(`UPDATE User SET Credentials=COALESCE(?,Credentials), Email=COALESCE(?,Email),
              UniqueID=COALESCE(?,UniqueID) WHERE UserID=?`,
           [row.Credentials||null, row.Email||null, row.EmployeeNumber||null, existing.UserID]);
         updated++;
       } else {
         const baseUser = `${firstName.charAt(0).toLowerCase()}${lastName.replace(/\s+/g,'').toLowerCase()}` || 'clinician';
         let username = baseUser; let suffix = 1;
-        while (queryOne('SELECT 1 FROM User WHERE Username=?', [username])) username = `${baseUser}${suffix++}`;
-        run(`INSERT INTO User (Username,PasswordHash,FullName,FirstName,LastName,Email,UniqueID,RoleID,IsClinician,Credentials,IsActive)
+        while (await queryOneAsync('SELECT 1 FROM User WHERE Username=?', [username])) username = `${baseUser}${suffix++}`;
+        await runAsync(`INSERT INTO User (Username,PasswordHash,FullName,FirstName,LastName,Email,UniqueID,RoleID,IsClinician,Credentials,IsActive)
              VALUES (?,?,?,?,?,?,?,?,1,?,1)`,
           [username, dummyHash, name, firstName, lastName,
            row.Email||null, row.EmployeeNumber||null, userRoleId, row.Credentials||null]);
         created++;
       }
     } catch(e) { errors.push({ row: idx+1, name, error: e.message }); skipped++; }
-  });
-  logAudit(null,'IMPORT','Clinician',null,`CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
+  }));
+  await logAudit(null,'IMPORT','Clinician',null,`CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
   res.json({ created, updated, skipped, errors, total: rows.length });
 });
 
@@ -7870,9 +7887,9 @@ app.post('/api/clinicians/import/csv', (req, res) => {
 // TRAINING UNITS CSV IMPORT / EXPORT
 // ============================================
 
-app.get('/api/training-units/export/csv', (req, res) => {
+app.get('/api/training-units/export/csv', async (req, res) => {
   try {
-    const rows = query(`SELECT Code, Name, TrainingPackage, Category FROM TrainingUnit WHERE IsActive=1 ORDER BY TrainingPackage, Name`);
+    const rows = await queryAsync(`SELECT Code, Name, TrainingPackage, Category FROM TrainingUnit WHERE IsActive=1 ORDER BY TrainingPackage, Name`);
     const headers = ['Code','Name','TrainingPackage','Category'];
     const esc = v => { const s = String(v ?? ''); return (s.includes(',') || s.includes('"') || s.includes('\n')) ? `"${s.replace(/"/g,'""')}"` : s; };
     const csv = [headers.join(','), ...rows.map(r => headers.map(h => esc(r[h] ?? '')).join(','))].join('\n');
@@ -7882,29 +7899,29 @@ app.get('/api/training-units/export/csv', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/training-units/import/csv', (req, res) => {
+app.post('/api/training-units/import/csv', async (req, res) => {
   const { rows } = req.body;
   if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'No rows provided' });
   let created = 0, updated = 0, skipped = 0;
   const errors = [];
-  rows.forEach((row, idx) => {
+  await Promise.all(rows.map(async (row, idx) => {
     const name = (row.Name || '').trim();
     const pkg  = (row.TrainingPackage || row.Package || '').trim();
     if (!name || !pkg) { errors.push({ row: idx+1, error: 'Missing Name or TrainingPackage' }); skipped++; return; }
-    const existing = queryOne('SELECT TrainingUnitID FROM TrainingUnit WHERE LOWER(Name)=LOWER(?) AND TrainingPackage=?', [name, pkg]);
+    const existing = await queryOneAsync('SELECT TrainingUnitID FROM TrainingUnit WHERE LOWER(Name)=LOWER(?) AND TrainingPackage=?', [name, pkg]);
     try {
       if (existing) {
-        run(`UPDATE TrainingUnit SET Code=COALESCE(?,Code), Category=COALESCE(?,Category) WHERE TrainingUnitID=?`,
+        await runAsync(`UPDATE TrainingUnit SET Code=COALESCE(?,Code), Category=COALESCE(?,Category) WHERE TrainingUnitID=?`,
           [row.Code||null, row.Category||null, existing.TrainingUnitID]);
         updated++;
       } else {
-        run(`INSERT INTO TrainingUnit (Code,Name,TrainingPackage,Category,IsActive) VALUES (?,?,?,?,1)`,
+        await runAsync(`INSERT INTO TrainingUnit (Code,Name,TrainingPackage,Category,IsActive) VALUES (?,?,?,?,1)`,
           [row.Code||null, name, pkg, row.Category||null]);
         created++;
       }
     } catch(e) { errors.push({ row: idx+1, name, error: e.message }); skipped++; }
-  });
-  logAudit(null,'IMPORT','TrainingUnit',null,`CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
+  }));
+  await logAudit(null,'IMPORT','TrainingUnit',null,`CSV import: ${created} created, ${updated} updated, ${skipped} skipped`);
   res.json({ created, updated, skipped, errors, total: rows.length });
 });
 
@@ -7912,12 +7929,12 @@ app.post('/api/training-units/import/csv', (req, res) => {
 // GLOBAL PATIENT SEARCH
 // ============================================
 
-app.get('/api/patient-search', (req, res) => {
+app.get('/api/patient-search', async (req, res) => {
   const { q } = req.query;
   if (!q || q.trim().length < 2) return res.json({ persons: [], tests: [], events: [] });
   const s = `%${q.trim()}%`;
   try {
-    const persons = query(`
+    const persons = await queryAsync(`
       SELECT p.PersonID, p.FullName, p.BadgeNumber, p.DateOfBirth,
              e.CompanyName as EmployerName, wt.Name as WorkerTypeName,
              COUNT(t.TestID) as TestCount
@@ -7929,7 +7946,7 @@ app.get('/api/patient-search', (req, res) => {
       GROUP BY p.PersonID
       ORDER BY p.FullName LIMIT 30`, [s, s, s]);
 
-    const tests = query(`
+    const tests = await queryAsync(`
       SELECT t.TestID, t.TestNumber, t.TestDate, t.TestTime,
              p.FullName as PersonName,
              p.PersonID, p.BadgeNumber,
@@ -7943,7 +7960,7 @@ app.get('/api/patient-search', (req, res) => {
       WHERE t.TestNumber LIKE ? OR p.FullName LIKE ? OR p.BadgeNumber LIKE ?
       ORDER BY t.TestDate DESC LIMIT 20`, [s, s, s]);
 
-    const events = query(`
+    const events = await queryAsync(`
       SELECT pe.EventID, pe.EventDate, pe.InjuryType as EventType, pe.InjuryType, pe.WrNwr,
              pe.Comment, pe.Referral,
              COALESCE(p.FullName, pe.PatientName) as PersonName,
@@ -7962,9 +7979,9 @@ app.get('/api/patient-search', (req, res) => {
 // PERSON CSV IMPORT / EXPORT
 // ============================================
 
-app.get('/api/persons/export/csv', (req, res) => {
+app.get('/api/persons/export/csv', async (req, res) => {
   try {
-    const persons = query(`
+    const persons = await queryAsync(`
       SELECT p.EmployeeNumber, p.FullName, p.BadgeNumber, p.Department, p.Position,
              e.CompanyName as Employer, wt.Name as WorkerType, s.Name as Sex,
              p.DateOfBirth, p.IsActive
@@ -7988,7 +8005,7 @@ app.get('/api/persons/export/csv', (req, res) => {
 });
 
 // CSV import for persons (multer text upload)
-app.post('/api/persons/import/csv', pdfUpload.single('file'), (req, res) => {
+app.post('/api/persons/import/csv', pdfUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
   try {
     const text = req.file.buffer.toString('utf-8');
@@ -8009,15 +8026,15 @@ app.post('/api/persons/import/csv', pdfUpload.single('file'), (req, res) => {
       if (!fullName) { skipped++; continue; }
 
       const existing = empNumber
-        ? queryOne('SELECT PersonID FROM Person WHERE EmployeeNumber=?', [empNumber])
-        : queryOne('SELECT PersonID FROM Person WHERE FullName=? AND IsActive=1', [fullName]);
+        ? await queryOneAsync('SELECT PersonID FROM Person WHERE EmployeeNumber=?', [empNumber])
+        : await queryOneAsync('SELECT PersonID FROM Person WHERE FullName=? AND IsActive=1', [fullName]);
 
       if (existing) {
-        run('UPDATE Person SET FullName=?, BadgeNumber=COALESCE(?,BadgeNumber) WHERE PersonID=?',
+        await runAsync('UPDATE Person SET FullName=?, BadgeNumber=COALESCE(?,BadgeNumber) WHERE PersonID=?',
           [fullName, badgeNumber, existing.PersonID]);
         updated++;
       } else {
-        run('INSERT INTO Person (FullName, EmployeeNumber, BadgeNumber, IsActive) VALUES (?,?,?,1)',
+        await runAsync('INSERT INTO Person (FullName, EmployeeNumber, BadgeNumber, IsActive) VALUES (?,?,?,1)',
           [fullName, empNumber, badgeNumber]);
         created++;
       }
@@ -8030,7 +8047,7 @@ app.post('/api/persons/import/csv', pdfUpload.single('file'), (req, res) => {
 // RANDOM LIST GENERATION (from system persons)
 // ============================================
 
-app.post('/api/random-lists/generate', (req, res) => {
+app.post('/api/random-lists/generate', async (req, res) => {
   const { listDate, shift, count, employerId, workerTypeId, notes } = req.body;
   if (!listDate || !shift) return res.status(400).json({ error: 'listDate and shift required' });
   const n = Math.max(1, parseInt(count) || 10);
@@ -8043,7 +8060,7 @@ app.post('/api/random-lists/generate', (req, res) => {
     const params = [];
     if (employerId)   { sql += ' AND p.EmployerID = ?';   params.push(employerId); }
     if (workerTypeId) { sql += ' AND p.WorkerTypeID = ?'; params.push(workerTypeId); }
-    const pool = query(sql, params);
+    const pool = await queryAsync(sql, params);
     if (!pool.length) return res.status(400).json({ error: 'No eligible persons found' });
 
     // Fisher-Yates shuffle then take n
@@ -8054,23 +8071,23 @@ app.post('/api/random-lists/generate', (req, res) => {
     }
     const selected = shuffled.slice(0, Math.min(n, shuffled.length));
 
-    const listResult = run(`INSERT INTO RandomTestList (ListDate, Shift, Notes, ImportedBy) VALUES (?,?,?,?)`,
+    const listResult = await runAsync(`INSERT INTO RandomTestList (ListDate, Shift, Notes, ImportedBy) VALUES (?,?,?,?)`,
       [listDate, shift, notes || `System-generated random selection (${n})`, null]);
     const listId = listResult.lastInsertRowid;
 
     for (const p of selected) {
-      run(`INSERT INTO RandomTestEntry (ListID, EmployeeNumber, EmployeeName, Department, Position, MatchedPersonID, Status)
+      await runAsync(`INSERT INTO RandomTestEntry (ListID, EmployeeNumber, EmployeeName, Department, Position, MatchedPersonID, Status)
            VALUES (?,?,?,?,?,?,'Pending')`,
         [listId, p.EmployeeNumber || '', p.FullName, p.Department || '', p.Position || '', p.PersonID]);
     }
 
-    const entries = query(`SELECT * FROM RandomTestEntry WHERE ListID=?`, [listId]);
+    const entries = await queryAsync(`SELECT * FROM RandomTestEntry WHERE ListID=?`, [listId]);
     res.json({ listId, count: selected.length, entries });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Generate random list from uploaded CSV of names
-app.post('/api/random-lists/from-csv', pdfUpload.single('file'), (req, res) => {
+app.post('/api/random-lists/from-csv', pdfUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
   const { listDate, shift, count, notes } = req.body;
   if (!listDate || !shift) return res.status(400).json({ error: 'listDate and shift required' });
@@ -8107,31 +8124,31 @@ app.post('/api/random-lists/from-csv', pdfUpload.single('file'), (req, res) => {
     }
     const selected = shuffled.slice(0, n);
 
-    const listResult = run(`INSERT INTO RandomTestList (ListDate, Shift, Notes) VALUES (?,?,?)`,
+    const listResult = await runAsync(`INSERT INTO RandomTestList (ListDate, Shift, Notes) VALUES (?,?,?)`,
       [listDate, shift, notes || `CSV import (${all.length} names, ${n} selected)`]);
     const listId = listResult.lastInsertRowid;
 
     for (const p of selected) {
       // Try to match to existing person
       const match = p.empNum
-        ? queryOne('SELECT PersonID FROM Person WHERE EmployeeNumber=?', [p.empNum])
-        : queryOne('SELECT PersonID FROM Person WHERE FullName=? AND IsActive=1', [p.name]);
-      run(`INSERT INTO RandomTestEntry (ListID, EmployeeNumber, EmployeeName, Department, Position, MatchedPersonID, Status)
+        ? await queryOneAsync('SELECT PersonID FROM Person WHERE EmployeeNumber=?', [p.empNum])
+        : await queryOneAsync('SELECT PersonID FROM Person WHERE FullName=? AND IsActive=1', [p.name]);
+      await runAsync(`INSERT INTO RandomTestEntry (ListID, EmployeeNumber, EmployeeName, Department, Position, MatchedPersonID, Status)
            VALUES (?,?,?,?,?,?,'Pending')`,
         [listId, p.empNum, p.name, p.dept, p.pos, match?.PersonID || null]);
     }
 
-    const entries = query(`SELECT * FROM RandomTestEntry WHERE ListID=?`, [listId]);
+    const entries = await queryAsync(`SELECT * FROM RandomTestEntry WHERE ListID=?`, [listId]);
     res.json({ listId, totalInFile: all.length, selected: n, entries });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Export random list as Excel
-app.get('/api/random-lists/:listId/export/excel', (req, res) => {
+app.get('/api/random-lists/:listId/export/excel', async (req, res) => {
   try {
-    const list = queryOne('SELECT * FROM RandomTestList WHERE ListID=?', [req.params.listId]);
+    const list = await queryOneAsync('SELECT * FROM RandomTestList WHERE ListID=?', [req.params.listId]);
     if (!list) return res.status(404).json({ error: 'List not found' });
-    const entries = query(`
+    const entries = await queryAsync(`
       SELECT e.EmployeeNumber, e.EmployeeName, e.Department, e.Position,
              e.Status, p.BadgeNumber, p.FullName as MatchedName
       FROM RandomTestEntry e
@@ -8168,11 +8185,11 @@ app.get('/api/random-lists/:listId/export/excel', (req, res) => {
 });
 
 // Export random list as print-ready HTML
-app.get('/api/random-lists/:listId/export/pdf', (req, res) => {
+app.get('/api/random-lists/:listId/export/pdf', async (req, res) => {
   try {
-    const list = queryOne('SELECT * FROM RandomTestList WHERE ListID=?', [req.params.listId]);
+    const list = await queryOneAsync('SELECT * FROM RandomTestList WHERE ListID=?', [req.params.listId]);
     if (!list) return res.status(404).json({ error: 'List not found' });
-    const entries = query(`
+    const entries = await queryAsync(`
       SELECT e.EmployeeNumber, e.EmployeeName, e.Department, e.Position, e.Status, p.BadgeNumber
       FROM RandomTestEntry e
       LEFT JOIN Person p ON e.MatchedPersonID = p.PersonID
@@ -8218,16 +8235,16 @@ button{margin:8px 0;padding:6px 14px;background:#2563eb;color:#fff;border:none;b
 });
 
 // Add all entries from a random list to ScheduledTest (pending queue)
-app.post('/api/random-lists/:listId/add-to-pending', (req, res) => {
+app.post('/api/random-lists/:listId/add-to-pending', async (req, res) => {
   try {
-    const list = queryOne('SELECT * FROM RandomTestList WHERE ListID=?', [req.params.listId]);
+    const list = await queryOneAsync('SELECT * FROM RandomTestList WHERE ListID=?', [req.params.listId]);
     if (!list) return res.status(404).json({ error: 'List not found' });
-    const entries = query(`SELECT * FROM RandomTestEntry WHERE ListID=? AND Status='Pending'`, [req.params.listId]);
-    const randomTypeId = queryOne('SELECT TestTypeID FROM TestType WHERE Code=?', ['RND'])?.TestTypeID;
+    const entries = await queryAsync(`SELECT * FROM RandomTestEntry WHERE ListID=? AND Status='Pending'`, [req.params.listId]);
+    const randomTypeId = (await queryOneAsync('SELECT TestTypeID FROM TestType WHERE Code=?', ['RND']))?.TestTypeID;
     let added = 0;
     for (const e of entries) {
       if (!e.MatchedPersonID) continue;
-      run(`INSERT INTO ScheduledTest (PersonID, ScheduledDate, TestTypeID, Notes, Status)
+      await runAsync(`INSERT INTO ScheduledTest (PersonID, ScheduledDate, TestTypeID, Notes, Status)
            VALUES (?,?,?,?,'Scheduled')`,
         [e.MatchedPersonID, list.ListDate, randomTypeId, `From random list #${list.ListID} (${list.Shift} shift)`]);
       added++;
@@ -8240,16 +8257,16 @@ app.post('/api/random-lists/:listId/add-to-pending', (req, res) => {
 // REPORT TEMPLATES (saved report configs)
 // ============================================
 
-app.get('/api/report-templates', (req, res) => {
-  try { res.json(query(`SELECT * FROM ReportTemplate ORDER BY CreatedAt DESC`)); }
+app.get('/api/report-templates', async (req, res) => {
+  try { res.json(await queryAsync(`SELECT * FROM ReportTemplate ORDER BY CreatedAt DESC`)); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/report-templates', (req, res) => {
+app.post('/api/report-templates', async (req, res) => {
   const { name, description, reportId, config, datePreset } = req.body;
   if (!name) return res.status(400).json({ error: 'name required' });
   try {
-    const r = run(
+    const r = await runAsync(
       `INSERT INTO ReportTemplate (Name, Description, ReportId, Config, DatePreset) VALUES (?,?,?,?,?)`,
       [name, description || null, reportId || null, config ? JSON.stringify(config) : null, datePreset || 'month']
     );
@@ -8257,11 +8274,11 @@ app.post('/api/report-templates', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.put('/api/report-templates/:id', (req, res) => {
+app.put('/api/report-templates/:id', async (req, res) => {
   const { name, description, reportId, config, datePreset } = req.body;
   if (!name) return res.status(400).json({ error: 'name required' });
   try {
-    run(
+    await runAsync(
       `UPDATE ReportTemplate SET Name=?,Description=?,ReportId=?,Config=?,DatePreset=? WHERE TemplateID=?`,
       [name, description || null, reportId || null, config ? JSON.stringify(config) : null, datePreset || 'month', req.params.id]
     );
@@ -8269,8 +8286,8 @@ app.put('/api/report-templates/:id', (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.delete('/api/report-templates/:id', (req, res) => {
-  try { run(`DELETE FROM ReportTemplate WHERE TemplateID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
+app.delete('/api/report-templates/:id', async (req, res) => {
+  try { await runAsync(`DELETE FROM ReportTemplate WHERE TemplateID=?`, [req.params.id]); res.json({ message: 'Deleted' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -8330,47 +8347,47 @@ function reportDataToWorkbook(reportId, data, meta) {
   return wb;
 }
 
-app.post('/api/reports/export/excel/:reportId', (req, res) => {
+app.post('/api/reports/export/excel/:reportId', async (req, res) => {
   const { reportId } = req.params;
   const { startDate, endDate, employerIds } = req.body;
   const employerFilter = employerIds?.length > 0 ? `AND p.EmployerID IN (${employerIds.join(',')})` : '';
   try {
     let data;
     switch (reportId) {
-      case 'daily-activity':         data = generateDailyActivityReport(startDate, endDate, employerFilter); break;
-      case 'non-negative-summary':   data = generateNonNegativeSummary(startDate, endDate, employerFilter); break;
-      case 'testing-compliance':     data = generateTestingComplianceReport(startDate, endDate, employerFilter); break;
-      case 'rft-register':           data = generateRFTRegister(startDate, endDate, employerFilter); break;
-      case 'lab-reconciliation':     data = generateLabReconciliation(startDate, endDate, employerFilter); break;
-      case 'pending-results':        data = generatePendingResultsReport(startDate, endDate, employerFilter); break;
-      case 'compliance-dashboard':   data = generateComplianceDashboard(startDate, endDate, employerFilter); break;
-      case 'policy-breach':          data = generatePolicyBreachRegister(startDate, endDate, employerFilter); break;
-      case 'audit-trail':            data = generateAuditTrailReport(startDate, endDate, employerFilter); break;
-      case 'substance-trends':       data = generateSubstanceTrends(startDate, endDate, employerFilter); break;
-      case 'high-risk-segmentation': data = generateHighRiskSegmentation(startDate, endDate, employerFilter); break;
-      case 'test-type-effectiveness':data = generateTestTypeEffectiveness(startDate, endDate, employerFilter); break;
-      case 'daily-presentation':     data = generateDailyPresentationReport(startDate, endDate); break;
-      case 'weekly-event':           data = generateWeeklyEventReport(startDate, endDate); break;
-      case 'clinical-workload':      data = generateClinicalWorkloadReport(startDate, endDate); break;
-      case 'data-quality':           data = generateDataQualityReport(startDate, endDate, employerFilter); break;
-      case 'logic-exception':        data = generateLogicExceptionReport(startDate, endDate, employerFilter); break;
-      case 'near-miss-aod':          data = generateNearMissReport(startDate, endDate, employerFilter); break;
-      case 'repeat-risk':            data = generateRepeatRiskReport(startDate, endDate, employerFilter); break;
-      case 'training-summary':       data = generateTrainingSummaryReport(startDate, endDate); break;
-      case 'training-expiry':        data = generateTrainingExpiryReport(startDate, endDate); break;
-      case 'acuity-casemix':         data = generateAcuityCasemix(startDate, endDate); break;
-      case 'disposition':            data = generateDispositionReport(startDate, endDate); break;
-      case 'ed-referral':            data = generateEdReferralReport(startDate, endDate); break;
-      case 'wri-analysis':           data = generateWriAnalysis(startDate, endDate); break;
-      case 'lost-time':              data = generateLostTimeReport(startDate, endDate); break;
-      case 'nwr-hospital':           data = generateNwrHospital(startDate, endDate); break;
-      case 'post-incident-linkage':  data = generatePostIncidentLinkage(startDate, endDate, employerFilter); break;
-      case 'injury-aod-correlation': data = generateInjuryAodCorrelation(startDate, endDate, employerFilter); break;
-      case 'eso-training':           data = generateEsoTrainingReport(startDate, endDate); break;
-      case 'cpd-summary':            data = generateCpdSummaryReport(startDate, endDate); break;
-      case 'workforce-cert':         data = generateWorkforceCertReport(startDate, endDate); break;
-      case 'quarterly-aod':          data = generateQuarterlyAodReport(startDate, endDate, employerFilter); break;
-      case 'incident-aod':           data = generateIncidentAodReport(startDate, endDate, employerFilter); break;
+      case 'daily-activity':         data = await generateDailyActivityReport(startDate, endDate, employerFilter); break;
+      case 'non-negative-summary':   data = await generateNonNegativeSummary(startDate, endDate, employerFilter); break;
+      case 'testing-compliance':     data = await generateTestingComplianceReport(startDate, endDate, employerFilter); break;
+      case 'rft-register':           data = await generateRFTRegister(startDate, endDate, employerFilter); break;
+      case 'lab-reconciliation':     data = await generateLabReconciliation(startDate, endDate, employerFilter); break;
+      case 'pending-results':        data = await generatePendingResultsReport(startDate, endDate, employerFilter); break;
+      case 'compliance-dashboard':   data = await generateComplianceDashboard(startDate, endDate, employerFilter); break;
+      case 'policy-breach':          data = await generatePolicyBreachRegister(startDate, endDate, employerFilter); break;
+      case 'audit-trail':            data = await generateAuditTrailReport(startDate, endDate, employerFilter); break;
+      case 'substance-trends':       data = await generateSubstanceTrends(startDate, endDate, employerFilter); break;
+      case 'high-risk-segmentation': data = await generateHighRiskSegmentation(startDate, endDate, employerFilter); break;
+      case 'test-type-effectiveness':data = await generateTestTypeEffectiveness(startDate, endDate, employerFilter); break;
+      case 'daily-presentation':     data = await generateDailyPresentationReport(startDate, endDate); break;
+      case 'weekly-event':           data = await generateWeeklyEventReport(startDate, endDate); break;
+      case 'clinical-workload':      data = await generateClinicalWorkloadReport(startDate, endDate); break;
+      case 'data-quality':           data = await generateDataQualityReport(startDate, endDate, employerFilter); break;
+      case 'logic-exception':        data = await generateLogicExceptionReport(startDate, endDate, employerFilter); break;
+      case 'near-miss-aod':          data = await generateNearMissReport(startDate, endDate, employerFilter); break;
+      case 'repeat-risk':            data = await generateRepeatRiskReport(startDate, endDate, employerFilter); break;
+      case 'training-summary':       data = await generateTrainingSummaryReport(startDate, endDate); break;
+      case 'training-expiry':        data = await generateTrainingExpiryReport(startDate, endDate); break;
+      case 'acuity-casemix':         data = await generateAcuityCasemix(startDate, endDate); break;
+      case 'disposition':            data = await generateDispositionReport(startDate, endDate); break;
+      case 'ed-referral':            data = await generateEdReferralReport(startDate, endDate); break;
+      case 'wri-analysis':           data = await generateWriAnalysis(startDate, endDate); break;
+      case 'lost-time':              data = await generateLostTimeReport(startDate, endDate); break;
+      case 'nwr-hospital':           data = await generateNwrHospital(startDate, endDate); break;
+      case 'post-incident-linkage':  data = await generatePostIncidentLinkage(startDate, endDate, employerFilter); break;
+      case 'injury-aod-correlation': data = await generateInjuryAodCorrelation(startDate, endDate, employerFilter); break;
+      case 'eso-training':           data = await generateEsoTrainingReport(startDate, endDate); break;
+      case 'cpd-summary':            data = await generateCpdSummaryReport(startDate, endDate); break;
+      case 'workforce-cert':         data = await generateWorkforceCertReport(startDate, endDate); break;
+      case 'quarterly-aod':          data = await generateQuarterlyAodReport(startDate, endDate, employerFilter); break;
+      case 'incident-aod':           data = await generateIncidentAodReport(startDate, endDate, employerFilter); break;
       default: return res.status(400).json({ error: `Unknown report: ${reportId}` });
     }
     const wb  = reportDataToWorkbook(reportId, data, { startDate, endDate });
@@ -8446,47 +8463,47 @@ ${body || '<p>No data for this report.</p>'}
 </body></html>`;
 }
 
-app.post('/api/reports/export/pdf/:reportId', (req, res) => {
+app.post('/api/reports/export/pdf/:reportId', async (req, res) => {
   const { reportId } = req.params;
   const { startDate, endDate, employerIds } = req.body;
   const employerFilter = employerIds?.length > 0 ? `AND p.EmployerID IN (${employerIds.join(',')})` : '';
   try {
     let data;
     switch (reportId) {
-      case 'daily-activity':         data = generateDailyActivityReport(startDate, endDate, employerFilter); break;
-      case 'non-negative-summary':   data = generateNonNegativeSummary(startDate, endDate, employerFilter); break;
-      case 'testing-compliance':     data = generateTestingComplianceReport(startDate, endDate, employerFilter); break;
-      case 'rft-register':           data = generateRFTRegister(startDate, endDate, employerFilter); break;
-      case 'lab-reconciliation':     data = generateLabReconciliation(startDate, endDate, employerFilter); break;
-      case 'pending-results':        data = generatePendingResultsReport(startDate, endDate, employerFilter); break;
-      case 'compliance-dashboard':   data = generateComplianceDashboard(startDate, endDate, employerFilter); break;
-      case 'policy-breach':          data = generatePolicyBreachRegister(startDate, endDate, employerFilter); break;
-      case 'audit-trail':            data = generateAuditTrailReport(startDate, endDate, employerFilter); break;
-      case 'substance-trends':       data = generateSubstanceTrends(startDate, endDate, employerFilter); break;
-      case 'high-risk-segmentation': data = generateHighRiskSegmentation(startDate, endDate, employerFilter); break;
-      case 'test-type-effectiveness':data = generateTestTypeEffectiveness(startDate, endDate, employerFilter); break;
-      case 'daily-presentation':     data = generateDailyPresentationReport(startDate, endDate); break;
-      case 'weekly-event':           data = generateWeeklyEventReport(startDate, endDate); break;
-      case 'clinical-workload':      data = generateClinicalWorkloadReport(startDate, endDate); break;
-      case 'data-quality':           data = generateDataQualityReport(startDate, endDate, employerFilter); break;
-      case 'logic-exception':        data = generateLogicExceptionReport(startDate, endDate, employerFilter); break;
-      case 'near-miss-aod':          data = generateNearMissReport(startDate, endDate, employerFilter); break;
-      case 'repeat-risk':            data = generateRepeatRiskReport(startDate, endDate, employerFilter); break;
-      case 'training-summary':       data = generateTrainingSummaryReport(startDate, endDate); break;
-      case 'training-expiry':        data = generateTrainingExpiryReport(startDate, endDate); break;
-      case 'acuity-casemix':         data = generateAcuityCasemix(startDate, endDate); break;
-      case 'disposition':            data = generateDispositionReport(startDate, endDate); break;
-      case 'ed-referral':            data = generateEdReferralReport(startDate, endDate); break;
-      case 'wri-analysis':           data = generateWriAnalysis(startDate, endDate); break;
-      case 'lost-time':              data = generateLostTimeReport(startDate, endDate); break;
-      case 'nwr-hospital':           data = generateNwrHospital(startDate, endDate); break;
-      case 'post-incident-linkage':  data = generatePostIncidentLinkage(startDate, endDate, employerFilter); break;
-      case 'injury-aod-correlation': data = generateInjuryAodCorrelation(startDate, endDate, employerFilter); break;
-      case 'eso-training':           data = generateEsoTrainingReport(startDate, endDate); break;
-      case 'cpd-summary':            data = generateCpdSummaryReport(startDate, endDate); break;
-      case 'workforce-cert':         data = generateWorkforceCertReport(startDate, endDate); break;
-      case 'quarterly-aod':          data = generateQuarterlyAodReport(startDate, endDate, employerFilter); break;
-      case 'incident-aod':           data = generateIncidentAodReport(startDate, endDate, employerFilter); break;
+      case 'daily-activity':         data = await generateDailyActivityReport(startDate, endDate, employerFilter); break;
+      case 'non-negative-summary':   data = await generateNonNegativeSummary(startDate, endDate, employerFilter); break;
+      case 'testing-compliance':     data = await generateTestingComplianceReport(startDate, endDate, employerFilter); break;
+      case 'rft-register':           data = await generateRFTRegister(startDate, endDate, employerFilter); break;
+      case 'lab-reconciliation':     data = await generateLabReconciliation(startDate, endDate, employerFilter); break;
+      case 'pending-results':        data = await generatePendingResultsReport(startDate, endDate, employerFilter); break;
+      case 'compliance-dashboard':   data = await generateComplianceDashboard(startDate, endDate, employerFilter); break;
+      case 'policy-breach':          data = await generatePolicyBreachRegister(startDate, endDate, employerFilter); break;
+      case 'audit-trail':            data = await generateAuditTrailReport(startDate, endDate, employerFilter); break;
+      case 'substance-trends':       data = await generateSubstanceTrends(startDate, endDate, employerFilter); break;
+      case 'high-risk-segmentation': data = await generateHighRiskSegmentation(startDate, endDate, employerFilter); break;
+      case 'test-type-effectiveness':data = await generateTestTypeEffectiveness(startDate, endDate, employerFilter); break;
+      case 'daily-presentation':     data = await generateDailyPresentationReport(startDate, endDate); break;
+      case 'weekly-event':           data = await generateWeeklyEventReport(startDate, endDate); break;
+      case 'clinical-workload':      data = await generateClinicalWorkloadReport(startDate, endDate); break;
+      case 'data-quality':           data = await generateDataQualityReport(startDate, endDate, employerFilter); break;
+      case 'logic-exception':        data = await generateLogicExceptionReport(startDate, endDate, employerFilter); break;
+      case 'near-miss-aod':          data = await generateNearMissReport(startDate, endDate, employerFilter); break;
+      case 'repeat-risk':            data = await generateRepeatRiskReport(startDate, endDate, employerFilter); break;
+      case 'training-summary':       data = await generateTrainingSummaryReport(startDate, endDate); break;
+      case 'training-expiry':        data = await generateTrainingExpiryReport(startDate, endDate); break;
+      case 'acuity-casemix':         data = await generateAcuityCasemix(startDate, endDate); break;
+      case 'disposition':            data = await generateDispositionReport(startDate, endDate); break;
+      case 'ed-referral':            data = await generateEdReferralReport(startDate, endDate); break;
+      case 'wri-analysis':           data = await generateWriAnalysis(startDate, endDate); break;
+      case 'lost-time':              data = await generateLostTimeReport(startDate, endDate); break;
+      case 'nwr-hospital':           data = await generateNwrHospital(startDate, endDate); break;
+      case 'post-incident-linkage':  data = await generatePostIncidentLinkage(startDate, endDate, employerFilter); break;
+      case 'injury-aod-correlation': data = await generateInjuryAodCorrelation(startDate, endDate, employerFilter); break;
+      case 'eso-training':           data = await generateEsoTrainingReport(startDate, endDate); break;
+      case 'cpd-summary':            data = await generateCpdSummaryReport(startDate, endDate); break;
+      case 'workforce-cert':         data = await generateWorkforceCertReport(startDate, endDate); break;
+      case 'quarterly-aod':          data = await generateQuarterlyAodReport(startDate, endDate, employerFilter); break;
+      case 'incident-aod':           data = await generateIncidentAodReport(startDate, endDate, employerFilter); break;
       default: return res.status(400).json({ error: `Unknown report: ${reportId}` });
     }
     const html = reportDataToHtml(reportId, data, { startDate, endDate });
@@ -8526,7 +8543,7 @@ const ALLOWED_GROUPBY = {
   },
 };
 
-app.post('/api/reports/custom', (req, res) => {
+app.post('/api/reports/custom', async (req, res) => {
   const { dataset, groupBy, startDate, endDate, employerIds } = req.body;
   if (!dataset || !['aod', 'patient', 'training'].includes(dataset))
     return res.status(400).json({ error: 'Invalid dataset. Use: aod | patient | training' });
@@ -8546,7 +8563,7 @@ app.post('/api/reports/custom', (req, res) => {
 
     if (dataset === 'aod') {
       const empWhere = empFilter ? `AND p.EmployerID IN (${empFilter.join(',')})` : '';
-      rows = query(`
+      rows = await queryAsync(`
         SELECT ${selectDims},
                COUNT(*) as Total,
                SUM(CASE WHEN t.OralResult = 'Non-Negative' THEN 1 ELSE 0 END) as NonNegative,
@@ -8564,7 +8581,7 @@ app.post('/api/reports/custom', (req, res) => {
       `, [startDate, endDate]);
 
     } else if (dataset === 'patient') {
-      rows = query(`
+      rows = await queryAsync(`
         SELECT ${selectDims},
                COUNT(*) as Total,
                SUM(CASE WHEN ev.WrNwr IN ('WR','WR Review') THEN 1 ELSE 0 END) as WR,
@@ -8578,7 +8595,7 @@ app.post('/api/reports/custom', (req, res) => {
       `, [startDate, endDate]);
 
     } else {
-      rows = query(`
+      rows = await queryAsync(`
         SELECT ${selectDims},
                COUNT(*) as Total,
                ROUND(SUM(tr.Hours), 1) as TotalHours,
@@ -8604,13 +8621,13 @@ app.post('/api/reports/custom', (req, res) => {
 // DRILL-DOWN â€” raw records behind an aggregate
 // ============================================
 
-app.post('/api/reports/drilldown', (req, res) => {
+app.post('/api/reports/drilldown', async (req, res) => {
   const { reportId, field, value, startDate, endDate, employerIds } = req.body;
-    const _expandedForExcel = employerIds?.length > 0 ? expandEmployerIds(employerIds) : employerIds;
-  const employerFilter = _expandedForExcel?.length > 0 
-    ? `AND p.EmployerID IN (${_expandedForExcel.join(',')})` 
+    const _expandedForExcel = employerIds?.length > 0 ? await expandEmployerIds(employerIds) : employerIds;
+  const employerFilter = _expandedForExcel?.length > 0
+    ? `AND p.EmployerID IN (${_expandedForExcel.join(',')})`
     : '';
-  
+
   try {
     let rows;
     if (reportId === 'daily-activity' || reportId === 'non-negative-summary' ||
@@ -8619,7 +8636,7 @@ app.post('/api/reports/drilldown', (req, res) => {
       const extra = value !== '__all__' && field
         ? `AND (t.TestDate = ? OR tt.Name = ? OR e.CompanyName = ? OR t.OralResult = ?)` : '';
       const extraParams = value !== '__all__' && field ? [value, value, value, value] : [];
-      rows = query(`
+      rows = await queryAsync(`
         SELECT t.TestID, t.TestNumber, t.TestDate, p.FullName, e.CompanyName,
                tt.Name as TestType, t.OralResult, t.BACFinalValue,
                t.OverallAODResult, t.TestStatus, t.IsNonNegative, t.IsPending
@@ -8631,7 +8648,7 @@ app.post('/api/reports/drilldown', (req, res) => {
         ORDER BY t.TestDate DESC LIMIT 500
       `, [startDate, endDate, ...extraParams]);
     } else if (reportId === 'daily-presentation' || reportId === 'weekly-event' || reportId === 'wri-analysis') {
-      rows = query(`
+      rows = await queryAsync(`
         SELECT ev.EventID, ev.EventDate, ev.EventTime, ev.PatientName,
                ev.WrNwr, ev.Classification, ev.BodyLocation, ev.InjuryType,
                ev.Referral, ev.Comment
@@ -8650,8 +8667,8 @@ app.post('/api/reports/drilldown', (req, res) => {
 });
 
 // Training-specific report generators (new)
-function generateTrainingSummaryReport(startDate, endDate) {
-  const summary = query(`
+async function generateTrainingSummaryReport(startDate, endDate) {
+  const summary = await queryAsync(`
     SELECT tr.TrainingType, COUNT(*) as Sessions, ROUND(SUM(tr.Hours),1) as TotalHours,
            COUNT(DISTINCT ta.TrainerID) as UniqueAttendees
     FROM TrainingRecord tr
@@ -8659,10 +8676,10 @@ function generateTrainingSummaryReport(startDate, endDate) {
     WHERE tr.TrainingDate BETWEEN ? AND ?
     GROUP BY tr.TrainingType ORDER BY Sessions DESC
   `, [startDate, endDate]);
-  const totals = query(`
+  const totals = (await queryAsync(`
     SELECT COUNT(*) as TotalSessions, ROUND(SUM(Hours),1) as TotalHours
     FROM TrainingRecord WHERE TrainingDate BETWEEN ? AND ?
-  `, [startDate, endDate])[0] || {};
+  `, [startDate, endDate]))[0] || {};
   return {
     summary: { totalSessions: totals.TotalSessions || 0, totalHours: totals.TotalHours || 0 },
     columns: [
@@ -8675,8 +8692,8 @@ function generateTrainingSummaryReport(startDate, endDate) {
   };
 }
 
-function generateTrainingExpiryReport(startDate, endDate) {
-  const expiring = query(`
+async function generateTrainingExpiryReport(startDate, endDate) {
+  const expiring = await queryAsync(`
     SELECT tr.TrainingType, tr.TrainingDate, tr.ExpiryDate, tr.Notes,
            t.Name as TrainerName,
            CAST(julianday(tr.ExpiryDate) - julianday('now') AS INTEGER) as DaysUntilExpiry
@@ -8714,29 +8731,29 @@ const docLibUpload = multer({
 });
 
 // GET /api/documents â€” list all active documents
-app.get('/api/documents', (req, res) => {
+app.get('/api/documents', async (req, res) => {
   try {
     const { category } = req.query;
     let sql = `SELECT DocumentID, Title, Description, Category, FileName, MimeType, FileSize, UploadedAt, UploadedBy FROM Document WHERE IsActive = 1`;
     const params = [];
     if (category) { sql += ` AND Category = ?`; params.push(category); }
     sql += ` ORDER BY Category, Title COLLATE NOCASE`;
-    res.json(query(sql, params));
+    res.json(await queryAsync(sql, params));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // GET /api/documents/categories â€” distinct category list
-app.get('/api/documents/categories', (req, res) => {
+app.get('/api/documents/categories', async (req, res) => {
   try {
-    const rows = query(`SELECT DISTINCT Category FROM Document WHERE IsActive = 1 ORDER BY Category`);
+    const rows = await queryAsync(`SELECT DISTINCT Category FROM Document WHERE IsActive = 1 ORDER BY Category`);
     res.json(rows.map(r => r.Category));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // GET /api/documents/:id/file â€” stream the file inline (open in browser)
-app.get('/api/documents/:id/file', (req, res) => {
+app.get('/api/documents/:id/file', async (req, res) => {
   try {
-    const doc = queryOne(`SELECT * FROM Document WHERE DocumentID = ? AND IsActive = 1`, [req.params.id]);
+    const doc = await queryOneAsync(`SELECT * FROM Document WHERE DocumentID = ? AND IsActive = 1`, [req.params.id]);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
     const filePath = join(DOCS_LIBRARY_DIR, doc.FilePath);
     if (!existsSync(filePath)) return res.status(404).json({ error: 'File not found on disk' });
@@ -8747,9 +8764,9 @@ app.get('/api/documents/:id/file', (req, res) => {
 });
 
 // GET /api/documents/:id/download â€” force download
-app.get('/api/documents/:id/download', (req, res) => {
+app.get('/api/documents/:id/download', async (req, res) => {
   try {
-    const doc = queryOne(`SELECT * FROM Document WHERE DocumentID = ? AND IsActive = 1`, [req.params.id]);
+    const doc = await queryOneAsync(`SELECT * FROM Document WHERE DocumentID = ? AND IsActive = 1`, [req.params.id]);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
     const filePath = join(DOCS_LIBRARY_DIR, doc.FilePath);
     if (!existsSync(filePath)) return res.status(404).json({ error: 'File not found on disk' });
@@ -8758,48 +8775,48 @@ app.get('/api/documents/:id/download', (req, res) => {
 });
 
 // POST /api/documents â€” upload a new document (admin)
-app.post('/api/documents', docLibUpload.single('file'), (req, res) => {
+app.post('/api/documents', docLibUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
   try {
     const { title, description, category } = req.body;
     if (!title?.trim()) return res.status(400).json({ error: 'Title is required' });
-    const result = run(
+    const result = await runAsync(
       `INSERT INTO Document (Title, Description, Category, FilePath, FileName, MimeType, FileSize, UploadedBy)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [title.trim(), description || null, category || 'General',
        req.file.filename, req.file.originalname,
        req.file.mimetype, req.file.size, null]
     );
-    logAudit(null, 'CREATE', 'Document', result.lastInsertRowid, `Uploaded: ${title}`);
+    await logAudit(null, 'CREATE', 'Document', result.lastInsertRowid, `Uploaded: ${title}`);
     res.json({ id: result.lastInsertRowid, message: 'Document uploaded' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // PUT /api/documents/:id â€” update metadata (admin)
-app.put('/api/documents/:id', (req, res) => {
+app.put('/api/documents/:id', async (req, res) => {
   try {
-    const doc = queryOne(`SELECT * FROM Document WHERE DocumentID = ?`, [req.params.id]);
+    const doc = await queryOneAsync(`SELECT * FROM Document WHERE DocumentID = ?`, [req.params.id]);
     if (!doc) return res.status(404).json({ error: 'Not found' });
     const { title, description, category } = req.body;
-    run(`UPDATE Document SET Title=?, Description=?, Category=?, IsActive=1 WHERE DocumentID=?`,
+    await runAsync(`UPDATE Document SET Title=?, Description=?, Category=?, IsActive=1 WHERE DocumentID=?`,
       [title ?? doc.Title, description ?? doc.Description, category ?? doc.Category, req.params.id]);
-    logAudit(null, 'UPDATE', 'Document', req.params.id, `Updated metadata`);
+    await logAudit(null, 'UPDATE', 'Document', req.params.id, `Updated metadata`);
     res.json({ message: 'Updated' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // DELETE /api/documents/:id â€” soft delete (admin)
-app.delete('/api/documents/:id', (req, res) => {
+app.delete('/api/documents/:id', async (req, res) => {
   try {
-    const doc = queryOne(`SELECT * FROM Document WHERE DocumentID = ?`, [req.params.id]);
+    const doc = await queryOneAsync(`SELECT * FROM Document WHERE DocumentID = ?`, [req.params.id]);
     if (!doc) return res.status(404).json({ error: 'Not found' });
-    run(`UPDATE Document SET IsActive = 0 WHERE DocumentID = ?`, [req.params.id]);
+    await runAsync(`UPDATE Document SET IsActive = 0 WHERE DocumentID = ?`, [req.params.id]);
     // Also remove from disk
     try {
       const fp = join(DOCS_LIBRARY_DIR, doc.FilePath);
       if (existsSync(fp)) unlinkSync(fp);
     } catch (_) { /* ignore fs errors */ }
-    logAudit(null, 'DELETE', 'Document', req.params.id, `Deleted: ${doc.Title}`);
+    await logAudit(null, 'DELETE', 'Document', req.params.id, `Deleted: ${doc.Title}`);
     res.json({ message: 'Deleted' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -8811,12 +8828,12 @@ app.delete('/api/documents/:id', (req, res) => {
 ensureColumn('ComplianceCheck', 'FormUrl', 'FormUrl TEXT');
 
 // GET /api/checks â€” list all checks with computed status
-app.get('/api/checks', (req, res) => {
+app.get('/api/checks', async (req, res) => {
   try {
-    const checks = query(`SELECT * FROM ComplianceCheck ORDER BY IsActive DESC, Name`);
+    const checks = await queryAsync(`SELECT * FROM ComplianceCheck ORDER BY IsActive DESC, Name`);
     const today = siteToday();
-    const result = checks.map(c => {
-      const last = queryOne(
+    const result = await Promise.all(checks.map(async c => {
+      const last = await queryOneAsync(
         `SELECT CompletedDate, CompletedBy FROM CheckCompletion
          WHERE CheckID = ? ORDER BY CompletedDate DESC, CompletionID DESC LIMIT 1`,
         [c.CheckID]
@@ -8837,19 +8854,19 @@ app.get('/api/checks', (req, res) => {
         else                                    status = 'ok';
       }
       return { ...c, lastCompletion: last || null, daysSinceLast, dueDate, status };
-    });
+    }));
     res.json(result);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // POST /api/checks â€” create check
-app.post('/api/checks', (req, res) => {
+app.post('/api/checks', async (req, res) => {
   const { name, description, frequencyDays, formUrl } = req.body;
   if (!name) return res.status(400).json({ error: 'name required' });
   const freq = parseInt(frequencyDays, 10);
   if (!freq || freq < 1) return res.status(400).json({ error: 'frequencyDays must be a positive integer' });
   try {
-    const r = run(
+    const r = await runAsync(
       `INSERT INTO ComplianceCheck (Name, Description, FrequencyDays, FormUrl) VALUES (?, ?, ?, ?)`,
       [name.trim(), description || null, freq, formUrl?.trim() || null]
     );
@@ -8858,13 +8875,13 @@ app.post('/api/checks', (req, res) => {
 });
 
 // PUT /api/checks/:id â€” update check
-app.put('/api/checks/:id', (req, res) => {
+app.put('/api/checks/:id', async (req, res) => {
   const { name, description, frequencyDays, isActive, formUrl } = req.body;
   if (!name) return res.status(400).json({ error: 'name required' });
   const freq = parseInt(frequencyDays, 10);
   if (!freq || freq < 1) return res.status(400).json({ error: 'frequencyDays must be a positive integer' });
   try {
-    run(
+    await runAsync(
       `UPDATE ComplianceCheck SET Name=?, Description=?, FrequencyDays=?, IsActive=?, FormUrl=? WHERE CheckID=?`,
       [name.trim(), description || null, freq, isActive ? 1 : 0, formUrl?.trim() || null, req.params.id]
     );
@@ -8873,18 +8890,18 @@ app.put('/api/checks/:id', (req, res) => {
 });
 
 // DELETE /api/checks/:id
-app.delete('/api/checks/:id', (req, res) => {
+app.delete('/api/checks/:id', async (req, res) => {
   try {
-    run(`DELETE FROM CheckCompletion WHERE CheckID=?`, [req.params.id]);
-    run(`DELETE FROM ComplianceCheck WHERE CheckID=?`, [req.params.id]);
+    await runAsync(`DELETE FROM CheckCompletion WHERE CheckID=?`, [req.params.id]);
+    await runAsync(`DELETE FROM ComplianceCheck WHERE CheckID=?`, [req.params.id]);
     res.json({ message: 'Deleted' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // GET /api/checks/:id/completions â€” completion history
-app.get('/api/checks/:id/completions', (req, res) => {
+app.get('/api/checks/:id/completions', async (req, res) => {
   try {
-    res.json(query(
+    res.json(await queryAsync(
       `SELECT * FROM CheckCompletion WHERE CheckID=? ORDER BY CompletedDate DESC, CompletionID DESC`,
       [req.params.id]
     ));
@@ -8892,13 +8909,13 @@ app.get('/api/checks/:id/completions', (req, res) => {
 });
 
 // POST /api/checks/:id/completions â€” record a completion
-app.post('/api/checks/:id/completions', (req, res) => {
+app.post('/api/checks/:id/completions', async (req, res) => {
   const { completedDate, completedBy, notes } = req.body;
   if (!completedDate) return res.status(400).json({ error: 'completedDate required' });
   if (!completedBy || !String(completedBy).trim())
     return res.status(400).json({ error: 'completedBy required' });
   try {
-    const r = run(
+    const r = await runAsync(
       `INSERT INTO CheckCompletion (CheckID, CompletedDate, CompletedBy, Notes) VALUES (?, ?, ?, ?)`,
       [req.params.id, completedDate, String(completedBy).trim(), notes || null]
     );
@@ -8907,9 +8924,9 @@ app.post('/api/checks/:id/completions', (req, res) => {
 });
 
 // DELETE /api/checks/:id/completions/:cid
-app.delete('/api/checks/:id/completions/:cid', (req, res) => {
+app.delete('/api/checks/:id/completions/:cid', async (req, res) => {
   try {
-    run(`DELETE FROM CheckCompletion WHERE CompletionID=? AND CheckID=?`,
+    await runAsync(`DELETE FROM CheckCompletion WHERE CompletionID=? AND CheckID=?`,
         [req.params.cid, req.params.id]);
     res.json({ message: 'Deleted' });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -8920,10 +8937,10 @@ app.delete('/api/checks/:id/completions/:cid', (req, res) => {
 // ============================================
 
 // 1. Patient_WR_Location â€” Work-Related injuries by body location
-app.get('/api/reports/patient-wr-location', (req, res) => {
+app.get('/api/reports/patient-wr-location', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    const results = query(`
+    const results = await queryAsync(`
       SELECT BodyLocation, COUNT(*) as Count
       FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
@@ -8932,13 +8949,13 @@ app.get('/api/reports/patient-wr-location', (req, res) => {
       GROUP BY BodyLocation
       ORDER BY Count DESC
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const total = queryOne(`
+
+    const total = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
         AND EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'Patient_WR_Location',
       filters: { WrNwr: 'WR or WR Review', startDate, endDate },
@@ -8954,10 +8971,10 @@ app.get('/api/reports/patient-wr-location', (req, res) => {
 });
 
 // 2. Patient_WR_Type â€” Work-Related injuries by type
-app.get('/api/reports/patient-wr-type', (req, res) => {
+app.get('/api/reports/patient-wr-type', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    const results = query(`
+    const results = await queryAsync(`
       SELECT InjuryType, COUNT(*) as Count
       FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
@@ -8966,13 +8983,13 @@ app.get('/api/reports/patient-wr-type', (req, res) => {
       GROUP BY InjuryType
       ORDER BY Count DESC
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const total = queryOne(`
+
+    const total = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
         AND EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'Patient_WR_Type',
       filters: { WrNwr: 'WR or WR Review', startDate, endDate },
@@ -8988,16 +9005,16 @@ app.get('/api/reports/patient-wr-type', (req, res) => {
 });
 
 // 3. Patient_WR_Class â€” Work vs Non-Work split (top-line KPI)
-app.get('/api/reports/patient-wr-class', (req, res) => {
+app.get('/api/reports/patient-wr-class', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    const results = query(`
+    const results = await queryAsync(`
       SELECT WrNwr, COUNT(*) as Count
       FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ?
         AND WrNwr IS NOT NULL AND WrNwr != ''
       GROUP BY WrNwr
-      ORDER BY 
+      ORDER BY
         CASE WrNwr
           WHEN 'WR' THEN 1
           WHEN 'WR Review' THEN 2
@@ -9008,12 +9025,12 @@ app.get('/api/reports/patient-wr-class', (req, res) => {
           ELSE 7
         END
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const total = queryOne(`
+
+    const total = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'Patient_WR_Class',
       filters: { startDate, endDate },
@@ -9029,12 +9046,12 @@ app.get('/api/reports/patient-wr-class', (req, res) => {
 });
 
 // 4. Patient_NWR_Class â€” Refined NWR classification (Hospital, Review, NWR)
-app.get('/api/reports/patient-nwr-class', (req, res) => {
+app.get('/api/reports/patient-nwr-class', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    const results = query(`
-      SELECT 
-        CASE 
+    const results = await queryAsync(`
+      SELECT
+        CASE
           WHEN Referral LIKE '%ED%' OR Referral LIKE '%Emergency%' THEN 'NWR Hospital'
           WHEN WrNwr = 'NWR Review' AND (Referral NOT LIKE '%ED%' OR Referral IS NULL) THEN 'NWR Review'
           WHEN WrNwr = 'NWR' AND (Referral NOT LIKE '%ED%' OR Referral IS NULL) THEN 'NWR'
@@ -9045,7 +9062,7 @@ app.get('/api/reports/patient-nwr-class', (req, res) => {
       WHERE (WrNwr LIKE 'NWR%' OR WrNwr LIKE 'Camp%')
         AND EventDate BETWEEN ? AND ?
       GROUP BY NWRClass
-      ORDER BY 
+      ORDER BY
         CASE NWRClass
           WHEN 'NWR Hospital' THEN 1
           WHEN 'NWR Review' THEN 2
@@ -9053,13 +9070,13 @@ app.get('/api/reports/patient-nwr-class', (req, res) => {
           ELSE 4
         END
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const total = queryOne(`
+
+    const total = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE (WrNwr LIKE 'NWR%' OR WrNwr LIKE 'Camp%')
         AND EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'Patient_NWR_Class',
       filters: { WrNwr: 'NWR or Camp (starts with NWR)', startDate, endDate },
@@ -9081,7 +9098,7 @@ app.get('/api/reports/patient-nwr-class', (req, res) => {
 
 // Patient Weekly Summary — total presentations, WR/NWR breakdown, referrals (incl. ED)
 // Query: ?date=YYYY-MM-DD (any day in the week; defaults to today). Week runs Mon–Sun.
-app.get('/api/reports/patient-weekly', (req, res) => {
+app.get('/api/reports/patient-weekly', async (req, res) => {
   try {
     const base = req.query.date ? new Date(req.query.date) : new Date();
     if (isNaN(base)) return res.status(400).json({ error: 'Invalid date' });
@@ -9091,29 +9108,29 @@ app.get('/api/reports/patient-weekly', (req, res) => {
     const fmtD = (d) => d.toISOString().slice(0, 10);
     const startDate = fmtD(monday), endDate = fmtD(sunday);
 
-    const total = queryOne(`SELECT COUNT(*) as c FROM PatientEvent WHERE EventDate BETWEEN ? AND ?`, [startDate, endDate])?.c || 0;
+    const total = (await queryOneAsync(`SELECT COUNT(*) as c FROM PatientEvent WHERE EventDate BETWEEN ? AND ?`, [startDate, endDate]))?.c || 0;
 
-    const wrNwr = query(`
+    const wrNwr = await queryAsync(`
       SELECT COALESCE(NULLIF(WrNwr,''), 'Unspecified') as WrNwr, COUNT(*) as Count
       FROM PatientEvent WHERE EventDate BETWEEN ? AND ?
       GROUP BY WrNwr ORDER BY Count DESC`, [startDate, endDate]);
 
-    const byDay = query(`
+    const byDay = await queryAsync(`
       SELECT EventDate, COUNT(*) as Count FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ? GROUP BY EventDate ORDER BY EventDate`, [startDate, endDate]);
 
-    const referrals = query(`
+    const referrals = await queryAsync(`
       SELECT COALESCE(NULLIF(Referral,''), 'None') as Referral, COUNT(*) as Count
       FROM PatientEvent WHERE EventDate BETWEEN ? AND ?
       GROUP BY Referral ORDER BY Count DESC`, [startDate, endDate]);
 
-    const edReferrals = queryOne(`
+    const edReferrals = (await queryOneAsync(`
       SELECT COUNT(*) as c FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ?
         AND (Referral LIKE '%ED%' OR Referral LIKE '%Emergency%' OR Referral LIKE '%Hospital%')`,
-      [startDate, endDate])?.c || 0;
+      [startDate, endDate]))?.c || 0;
 
-    const byInjuryType = query(`
+    const byInjuryType = await queryAsync(`
       SELECT COALESCE(NULLIF(InjuryType,''), 'Unspecified') as InjuryType, COUNT(*) as Count
       FROM PatientEvent WHERE EventDate BETWEEN ? AND ?
       GROUP BY InjuryType ORDER BY Count DESC`, [startDate, endDate]);
@@ -9132,11 +9149,11 @@ app.get('/api/reports/patient-weekly', (req, res) => {
 });
 
 // 5. WR_Injury_Outcome â€” Return To Work outcomes
-app.get('/api/reports/wr-injury-outcome', (req, res) => {
+app.get('/api/reports/wr-injury-outcome', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    const results = query(`
-      SELECT 
+    const results = await queryAsync(`
+      SELECT
         COALESCE(NULLIF(RtwPlan, ''), 'Unknown / Not Specified') as Outcome,
         COUNT(*) as Count
       FROM PatientEvent
@@ -9145,13 +9162,13 @@ app.get('/api/reports/wr-injury-outcome', (req, res) => {
       GROUP BY RtwPlan
       ORDER BY Count DESC
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const total = queryOne(`
+
+    const total = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
         AND EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'WR_Injury_Outcome',
       filters: { WrNwr: 'WR or WR Review', startDate, endDate },
@@ -9171,11 +9188,11 @@ app.get('/api/reports/wr-injury-outcome', (req, res) => {
 // ============================================
 
 // 6. AOD_Weekly_Summary â€” Weekly count of AOD tests by type
-app.get('/api/reports/aod-weekly-summary', (req, res) => {
+app.get('/api/reports/aod-weekly-summary', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    const results = query(`
-      SELECT 
+    const results = await queryAsync(`
+      SELECT
         COALESCE(tt.Name, 'Unknown') as TestType,
         COUNT(*) as TestCount
       FROM AODTest t
@@ -9184,12 +9201,12 @@ app.get('/api/reports/aod-weekly-summary', (req, res) => {
       GROUP BY tt.Name
       ORDER BY TestCount DESC
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const total = queryOne(`
+
+    const total = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM AODTest
       WHERE TestDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'AOD_Weekly_Summary',
       filters: { startDate, endDate },
@@ -9206,17 +9223,17 @@ app.get('/api/reports/aod-weekly-summary', (req, res) => {
 });
 
 // 7. AOD_NonNegative â€” Non-negative AOD results
-app.get('/api/reports/aod-nonnegative', (req, res) => {
+app.get('/api/reports/aod-nonnegative', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    
+
     // Count based on multiple non-negative indicators
-    const totalTests = queryOne(`
+    const totalTests = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM AODTest
       WHERE TestDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const nonNegativeCount = queryOne(`
+
+    const nonNegativeCount = await queryOneAsync(`
       SELECT COUNT(*) as NonNegativeCount FROM AODTest
       WHERE TestDate BETWEEN ? AND ?
         AND (
@@ -9230,11 +9247,11 @@ app.get('/api/reports/aod-nonnegative', (req, res) => {
           OR IsNonNegative = 1
         )
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     // Breakdown by type
-    const breakdown = query(`
-      SELECT 
-        CASE 
+    const breakdown = await queryAsync(`
+      SELECT
+        CASE
           WHEN OralResult = 'Non-Negative' THEN 'Oral Non-Negative'
           WHEN UrineResult = 'Non-Negative' THEN 'Urine Non-Negative'
           WHEN FinalBACOutcome = 'Positive' THEN 'BAC Positive'
@@ -9256,7 +9273,7 @@ app.get('/api/reports/aod-nonnegative', (req, res) => {
         )
       GROUP BY NonNegativeType
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'AOD_NonNegative',
       filters: { startDate, endDate },
@@ -9273,38 +9290,38 @@ app.get('/api/reports/aod-nonnegative', (req, res) => {
 });
 
 // 8. Summary Inputs â€” Headline numbers for front-page reporting
-app.get('/api/reports/summary-inputs', (req, res) => {
+app.get('/api/reports/summary-inputs', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    
-    const totalTreatments = queryOne(`
+
+    const totalTreatments = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const activeClinicians = queryOne(`
+
+    const activeClinicians = await queryOneAsync(`
       SELECT COUNT(DISTINCT ClinicianID) as Count FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ?
         AND ClinicianID IS NOT NULL
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const totalAODTests = queryOne(`
+
+    const totalAODTests = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM AODTest
       WHERE TestDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const wrCount = queryOne(`
+
+    const wrCount = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
         AND EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const nwrCount = queryOne(`
+
+    const nwrCount = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE (WrNwr LIKE 'NWR%' OR WrNwr LIKE 'Camp%')
         AND EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'Data_Summary_Inputs',
       filters: { startDate, endDate },
@@ -9320,12 +9337,12 @@ app.get('/api/reports/summary-inputs', (req, res) => {
 });
 
 // 9. Site Weekly Event Report â€” Final presentation layer
-app.get('/api/reports/site-weekly-event', (req, res) => {
+app.get('/api/reports/site-weekly-event', async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
-    
+
     // Compile all data into one comprehensive report
-    const wrByLocation = query(`
+    const wrByLocation = await queryAsync(`
       SELECT BodyLocation, COUNT(*) as Count
       FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
@@ -9333,8 +9350,8 @@ app.get('/api/reports/site-weekly-event', (req, res) => {
         AND BodyLocation IS NOT NULL
       GROUP BY BodyLocation ORDER BY Count DESC
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const wrByType = query(`
+
+    const wrByType = await queryAsync(`
       SELECT InjuryType, COUNT(*) as Count
       FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
@@ -9342,48 +9359,48 @@ app.get('/api/reports/site-weekly-event', (req, res) => {
         AND InjuryType IS NOT NULL
       GROUP BY InjuryType ORDER BY Count DESC
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const wrClass = query(`
+
+    const wrClass = await queryAsync(`
       SELECT WrNwr, COUNT(*) as Count
       FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ?
       GROUP BY WrNwr
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const rtwOutcomes = query(`
+
+    const rtwOutcomes = await queryAsync(`
       SELECT COALESCE(NULLIF(RtwPlan, ''), 'Not Specified') as Outcome, COUNT(*) as Count
       FROM PatientEvent
       WHERE (WrNwr = 'WR' OR WrNwr = 'WR Review')
         AND EventDate BETWEEN ? AND ?
       GROUP BY RtwPlan
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const aodSummary = query(`
+
+    const aodSummary = await queryAsync(`
       SELECT COALESCE(tt.Name, 'Unknown') as TestType, COUNT(*) as Count
       FROM AODTest t
       LEFT JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
       WHERE t.TestDate BETWEEN ? AND ?
       GROUP BY tt.Name
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const nonNegCount = queryOne(`
+
+    const nonNegCount = await queryOneAsync(`
       SELECT COUNT(*) as Count FROM AODTest
       WHERE TestDate BETWEEN ? AND ?
-        AND (OralResult = 'Non-Negative' OR UrineResult = 'Non-Negative' 
+        AND (OralResult = 'Non-Negative' OR UrineResult = 'Non-Negative'
              OR FinalDrugOutcome = 'Non-Negative' OR FinalBACOutcome = 'Positive'
              OR IsNonNegative = 1)
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const totalTreatments = queryOne(`
+
+    const totalTreatments = await queryOneAsync(`
       SELECT COUNT(*) as Total FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ?
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
-    const activeClinicians = queryOne(`
+
+    const activeClinicians = await queryOneAsync(`
       SELECT COUNT(DISTINCT ClinicianID) as Count FROM PatientEvent
       WHERE EventDate BETWEEN ? AND ? AND ClinicianID IS NOT NULL
     `, [startDate || '1970-01-01', endDate || '9999-12-31']);
-    
+
     res.json({
       report: 'Site_Weekly_Event_Report',
       period: { startDate, endDate },
@@ -9424,20 +9441,20 @@ function defineSCJVCategory(testTypeCode, testTypeName) {
 }
 
 // 1. AOD Quarterly Summary â€” Aggregated KPI-style output
-app.get('/api/reports/aod-quarterly-summary', (req, res) => {
+app.get('/api/reports/aod-quarterly-summary', async (req, res) => {
   try {
     const { year, quarter } = req.query;
     if (!year || !quarter) return res.status(400).json({ error: 'year and quarter required' });
-    
+
     // Calculate quarter date range
     const quarterStartMonth = (parseInt(quarter) - 1) * 3 + 1;
     const startDate = `${year}-${String(quarterStartMonth).padStart(2, '0')}-01`;
     const endMonth = quarterStartMonth + 2;
     const endDate = `${year}-${String(endMonth).padStart(2, '0')}-31`;
-    
+
     // Get all tests in quarter with derived fields
-    const tests = query(`
-      SELECT 
+    const tests = await queryAsync(`
+      SELECT
         t.*,
         tt.Code as TestTypeCode,
         tt.Name as TestTypeName,
@@ -9447,29 +9464,29 @@ app.get('/api/reports/aod-quarterly-summary', (req, res) => {
         e.CompanyName as Company,
         e.Category as Contract,
         c.Name as TesterName,
-        CASE 
-          WHEN t.OralResult = 'Negative' THEN 1 
-          ELSE 0 
+        CASE
+          WHEN t.OralResult = 'Negative' THEN 1
+          ELSE 0
         END as _IsOral_Negative,
-        CASE 
-          WHEN t.OralResult = 'Non-Negative' 
-            OR t.UrineResult = 'Non-Negative' 
+        CASE
+          WHEN t.OralResult = 'Non-Negative'
+            OR t.UrineResult = 'Non-Negative'
             OR t.FinalDrugOutcome = 'Non-Negative'
             OR t.OverrideDrugResult IS NOT NULL
-          THEN 1 ELSE 0 
+          THEN 1 ELSE 0
         END as _IsDrug_NonNegative,
-        CASE 
-          WHEN t.IsPending = 1 OR t.TestStatus = 'Pending' THEN 1 
-          ELSE 0 
+        CASE
+          WHEN t.IsPending = 1 OR t.TestStatus = 'Pending' THEN 1
+          ELSE 0
         END as _IsPending,
-        CASE 
-          WHEN t.BACResult = 'Positive' 
+        CASE
+          WHEN t.BACResult = 'Positive'
             OR t.FinalBACOutcome = 'Positive'
             OR (t.BACFinalValue > 0 OR t.BACInitialValue > 0)
             OR t.OverrideBACResult IS NOT NULL
-          THEN 1 ELSE 0 
+          THEN 1 ELSE 0
         END as _IsBAC_Positive,
-        CASE 
+        CASE
           WHEN tt.Code LIKE '%RND%' OR tt.Name LIKE '%Random%' THEN 'Random'
           WHEN tt.Code LIKE '%CAU%' OR tt.Name LIKE '%Cause%' THEN 'For Cause'
           WHEN tt.Code LIKE '%PRE%' OR tt.Name LIKE '%Pre-Employment%' THEN 'Pre-Employment'
@@ -9484,7 +9501,7 @@ app.get('/api/reports/aod-quarterly-summary', (req, res) => {
       LEFT JOIN Clinician c ON t.ClinicianID = c.ClinicianID
       WHERE t.TestDate BETWEEN ? AND ?
     `, [startDate, endDate]);
-    
+
     // Aggregate by SCJV Test Category
     const categories = {};
     tests.forEach(t => {
@@ -9502,13 +9519,13 @@ app.get('/api/reports/aod-quarterly-summary', (req, res) => {
           Other_Pending: 0
         };
       }
-      
+
       // Drug stats
       categories[cat].Drug_Total++;
       if (t._IsDrug_NonNegative) categories[cat].Drug_Positive++;
       else if (t._IsPending) categories[cat].Drug_Pending++;
       else categories[cat].Drug_Negative++;
-      
+
       // Alcohol stats
       if (t.BACUndertaken || t.BACInitialValue > 0 || t.BACFinalValue > 0) {
         categories[cat].Alcohol_Total++;
@@ -9516,7 +9533,7 @@ app.get('/api/reports/aod-quarterly-summary', (req, res) => {
         else categories[cat].Alcohol_Negative++;
       }
     });
-    
+
     // Summary table
     const summaryRows = Object.values(categories).map(c => ({
       SCJV_Test_Category: c.SCJV_Test_Category,
@@ -9526,11 +9543,11 @@ app.get('/api/reports/aod-quarterly-summary', (req, res) => {
       BAC_NonNegative: c.Alcohol_Positive,
       Pending_Results: c.Drug_Pending
     }));
-    
+
     // Unique employees by category
-    const uniqueEmployees = query(`
-      SELECT 
-        CASE 
+    const uniqueEmployees = await queryAsync(`
+      SELECT
+        CASE
           WHEN tt.Code LIKE '%RND%' OR tt.Name LIKE '%Random%' THEN 'Random'
           WHEN tt.Code LIKE '%CAU%' OR tt.Name LIKE '%Cause%' THEN 'For Cause'
           WHEN tt.Code LIKE '%PRE%' OR tt.Name LIKE '%Pre-Employment%' THEN 'Pre-Employment'
@@ -9544,16 +9561,16 @@ app.get('/api/reports/aod-quarterly-summary', (req, res) => {
       WHERE t.TestDate BETWEEN ? AND ?
       GROUP BY SCJV_Test_Category
     `, [startDate, endDate]);
-    
+
     // Total tests
-    const totals = queryOne(`
-      SELECT 
+    const totals = await queryOneAsync(`
+      SELECT
         COUNT(*) as Total_Tests,
         COUNT(DISTINCT PersonID) as Total_Unique_Employees
       FROM AODTest
       WHERE TestDate BETWEEN ? AND ?
     `, [startDate, endDate]);
-    
+
     res.json({
       report: 'AOD_Quarterly_Summary',
       period: { year, quarter, startDate, endDate },
@@ -9568,18 +9585,18 @@ app.get('/api/reports/aod-quarterly-summary', (req, res) => {
 });
 
 // 2. AOD Quarterly Detail â€” Full dataset with all fields
-app.get('/api/reports/aod-quarterly-detail', (req, res) => {
+app.get('/api/reports/aod-quarterly-detail', async (req, res) => {
   try {
     const { year, quarter, scjvCategory } = req.query;
     if (!year || !quarter) return res.status(400).json({ error: 'year and quarter required' });
-    
+
     const quarterStartMonth = (parseInt(quarter) - 1) * 3 + 1;
     const startDate = `${year}-${String(quarterStartMonth).padStart(2, '0')}-01`;
     const endMonth = quarterStartMonth + 2;
     const endDate = `${year}-${String(endMonth).padStart(2, '0')}-31`;
-    
+
     let sql = `
-      SELECT 
+      SELECT
         t.TestDate as Date,
         t.TestTime as Time,
         p.FullName as Name,
@@ -9601,7 +9618,7 @@ app.get('/api/reports/aod-quarterly-detail', (req, res) => {
         t.OverrideBACResult as Overwrite_BAC_Result,
         t.OverrideDrugResult as Overwrite_Drug_Result,
         t.PersonID as EmployeeKey,
-        CASE 
+        CASE
           WHEN tt.Code LIKE '%RND%' OR tt.Name LIKE '%Random%' THEN 'Random'
           WHEN tt.Code LIKE '%CAU%' OR tt.Name LIKE '%Cause%' THEN 'For Cause'
           WHEN tt.Code LIKE '%PRE%' OR tt.Name LIKE '%Pre-Employment%' THEN 'Pre-Employment'
@@ -9613,7 +9630,7 @@ app.get('/api/reports/aod-quarterly-detail', (req, res) => {
         t.OralResult as _OralText,
         t.ConfirmatoryResult as _ConfText,
         t.BACFinalValue as _SecondBAC_Num,
-        CASE 
+        CASE
           WHEN t.OralResult = 'Non-Negative' OR t.UrineResult = 'Non-Negative' OR t.FinalDrugOutcome = 'Non-Negative' THEN 'NonNegative'
           WHEN t.OralResult = 'Negative' THEN 'Negative'
           WHEN t.IsPending = 1 THEN 'Pending'
@@ -9631,10 +9648,10 @@ app.get('/api/reports/aod-quarterly-detail', (req, res) => {
       WHERE t.TestDate BETWEEN ? AND ?
     `;
     const params = [`Q${quarter} ${year}`, startDate, endDate];
-    
+
     if (scjvCategory) {
       sql += ` AND (
-        CASE 
+        CASE
           WHEN tt.Code LIKE '%RND%' OR tt.Name LIKE '%Random%' THEN 'Random'
           WHEN tt.Code LIKE '%CAU%' OR tt.Name LIKE '%Cause%' THEN 'For Cause'
           WHEN tt.Code LIKE '%PRE%' OR tt.Name LIKE '%Pre-Employment%' THEN 'Pre-Employment'
@@ -9645,11 +9662,11 @@ app.get('/api/reports/aod-quarterly-detail', (req, res) => {
       )`;
       params.push(scjvCategory);
     }
-    
+
     sql += ` ORDER BY t.TestDate DESC, t.TestTime DESC`;
-    
-    const rows = query(sql, params);
-    
+
+    const rows = await queryAsync(sql, params);
+
     res.json({
       report: 'AOD_Quarterly_Detail',
       period: { year, quarter, startDate, endDate },
@@ -9670,18 +9687,18 @@ app.get('/api/reports/aod-quarterly-detail', (req, res) => {
 });
 
 // 3. AOD Positive BAC Report â€” Detailed positive alcohol cases
-app.get('/api/reports/aod-quarterly-positive-bac', (req, res) => {
+app.get('/api/reports/aod-quarterly-positive-bac', async (req, res) => {
   try {
     const { year, quarter } = req.query;
     if (!year || !quarter) return res.status(400).json({ error: 'year and quarter required' });
-    
+
     const quarterStartMonth = (parseInt(quarter) - 1) * 3 + 1;
     const startDate = `${year}-${String(quarterStartMonth).padStart(2, '0')}-01`;
     const endMonth = quarterStartMonth + 2;
     const endDate = `${year}-${String(endMonth).padStart(2, '0')}-31`;
-    
-    const rows = query(`
-      SELECT 
+
+    const rows = await queryAsync(`
+      SELECT
         t.TestDate as Date,
         t.TestTime as Time,
         p.FullName as Name,
@@ -9707,7 +9724,7 @@ app.get('/api/reports/aod-quarterly-positive-bac', (req, res) => {
         t.BACFinalValue as _SecondBAC_Num,
         1 as _IsBAC_Positive,
         CASE WHEN t.IsPending = 1 THEN 1 ELSE 0 END as _IsPending,
-        CASE 
+        CASE
           WHEN tt.Code LIKE '%RND%' OR tt.Name LIKE '%Random%' THEN 'Random'
           WHEN tt.Code LIKE '%CAU%' OR tt.Name LIKE '%Cause%' THEN 'For Cause'
           ELSE 'Other'
@@ -9719,15 +9736,15 @@ app.get('/api/reports/aod-quarterly-positive-bac', (req, res) => {
       LEFT JOIN Clinician c ON t.ClinicianID = c.ClinicianID
       WHERE t.TestDate BETWEEN ? AND ?
         AND (
-          t.BACResult = 'Positive' 
+          t.BACResult = 'Positive'
           OR t.FinalBACOutcome = 'Positive'
-          OR t.BACFinalValue > 0 
+          OR t.BACFinalValue > 0
           OR t.BACInitialValue > 0
           OR t.OverrideBACResult IS NOT NULL
         )
       ORDER BY t.TestDate DESC
     `, [`Q${quarter} ${year}`, startDate, endDate]);
-    
+
     res.json({
       report: 'AOD_Quarterly_POS_BAC',
       period: { year, quarter, startDate, endDate },
@@ -9739,18 +9756,18 @@ app.get('/api/reports/aod-quarterly-positive-bac', (req, res) => {
 });
 
 // 4. AOD For Cause / Exception Report
-app.get('/api/reports/aod-quarterly-for-cause', (req, res) => {
+app.get('/api/reports/aod-quarterly-for-cause', async (req, res) => {
   try {
     const { year, quarter } = req.query;
     if (!year || !quarter) return res.status(400).json({ error: 'year and quarter required' });
-    
+
     const quarterStartMonth = (parseInt(quarter) - 1) * 3 + 1;
     const startDate = `${year}-${String(quarterStartMonth).padStart(2, '0')}-01`;
     const endMonth = quarterStartMonth + 2;
     const endDate = `${year}-${String(endMonth).padStart(2, '0')}-31`;
-    
-    const rows = query(`
-      SELECT 
+
+    const rows = await queryAsync(`
+      SELECT
         t.TestDate as Date,
         t.TestTime as Time,
         p.FullName as Name,
@@ -9780,7 +9797,7 @@ app.get('/api/reports/aod-quarterly-for-cause', (req, res) => {
         AND (tt.Code LIKE '%CAU%' OR tt.Name LIKE '%Cause%' OR tt.Name LIKE '%For Cause%')
       ORDER BY t.TestDate DESC
     `, [startDate, endDate]);
-    
+
     res.json({
       report: 'AOD_For_Cause_Exception',
       period: { year, quarter, startDate, endDate },
@@ -9792,19 +9809,19 @@ app.get('/api/reports/aod-quarterly-for-cause', (req, res) => {
 });
 
 // 5. AOD Pending & Other Report
-app.get('/api/reports/aod-quarterly-pending', (req, res) => {
+app.get('/api/reports/aod-quarterly-pending', async (req, res) => {
   try {
     const { year, quarter } = req.query;
     if (!year || !quarter) return res.status(400).json({ error: 'year and quarter required' });
-    
+
     const quarterStartMonth = (parseInt(quarter) - 1) * 3 + 1;
     const startDate = `${year}-${String(quarterStartMonth).padStart(2, '0')}-01`;
     const endMonth = quarterStartMonth + 2;
     const endDate = `${year}-${String(endMonth).padStart(2, '0')}-31`;
-    
-    const rows = query(`
-      SELECT 
-        CASE 
+
+    const rows = await queryAsync(`
+      SELECT
+        CASE
           WHEN tt.Code LIKE '%RND%' OR tt.Name LIKE '%Random%' THEN 'Random'
           WHEN tt.Code LIKE '%CAU%' OR tt.Name LIKE '%Cause%' THEN 'For Cause'
           WHEN tt.Code LIKE '%PRE%' OR tt.Name LIKE '%Pre-Employment%' THEN 'Pre-Employment'
@@ -9825,7 +9842,7 @@ app.get('/api/reports/aod-quarterly-pending', (req, res) => {
         t.UrineResult as Urine_Result,
         t.ConfirmatoryResult as Confirmatory_result,
         t.Notes,
-        CASE 
+        CASE
           WHEN t.IsPending = 1 THEN 'Pending'
           WHEN t.OralResult IS NULL AND t.UrineResult IS NULL THEN 'No Result Recorded'
           ELSE 'Other'
@@ -9838,7 +9855,7 @@ app.get('/api/reports/aod-quarterly-pending', (req, res) => {
         AND (t.IsPending = 1 OR t.OralResult IS NULL OR t.TestStatus = 'Pending')
       ORDER BY t.TestDate DESC
     `, [startDate, endDate]);
-    
+
     res.json({
       report: 'AOD_Pending_Other',
       period: { year, quarter, startDate, endDate },
@@ -9850,18 +9867,18 @@ app.get('/api/reports/aod-quarterly-pending', (req, res) => {
 });
 
 // 6. AOD Quarter Non-Negatives â€” Oral Non-Negative Results
-app.get('/api/reports/aod-quarterly-nonnegative', (req, res) => {
+app.get('/api/reports/aod-quarterly-nonnegative', async (req, res) => {
   try {
     const { year, quarter } = req.query;
     if (!year || !quarter) return res.status(400).json({ error: 'year and quarter required' });
-    
+
     const quarterStartMonth = (parseInt(quarter) - 1) * 3 + 1;
     const startDate = `${year}-${String(quarterStartMonth).padStart(2, '0')}-01`;
     const endMonth = quarterStartMonth + 2;
     const endDate = `${year}-${String(endMonth).padStart(2, '0')}-31`;
-    
-    const rows = query(`
-      SELECT 
+
+    const rows = await queryAsync(`
+      SELECT
         t.TestDate as Date,
         t.TestTime as Time,
         p.FullName as Name,
@@ -9892,7 +9909,7 @@ app.get('/api/reports/aod-quarterly-nonnegative', (req, res) => {
         )
       ORDER BY t.TestDate DESC
     `, [startDate, endDate]);
-    
+
     res.json({
       report: 'AOD_Quarter_NonNegatives',
       period: { year, quarter, startDate, endDate },
@@ -9908,8 +9925,8 @@ app.get('/api/reports/aod-quarterly-nonnegative', (req, res) => {
 // ============================================
 
 // Get archive settings
-app.get('/api/admin/archive/settings', requireAdmin, (req, res) => {
-  const row = queryOne(`SELECT ArchiveSettings FROM AppSettings WHERE SettingKey = 'SYSTEM_SETTINGS'`);
+app.get('/api/admin/archive/settings', requireAdmin, async (req, res) => {
+  const row = await queryOneAsync(`SELECT ArchiveSettings FROM AppSettings WHERE SettingKey = 'SYSTEM_SETTINGS'`);
   let settings = {};
   try { settings = JSON.parse(row?.ArchiveSettings || '{}'); } catch {}
   const defaults = {
@@ -9923,24 +9940,24 @@ app.get('/api/admin/archive/settings', requireAdmin, (req, res) => {
 });
 
 // Save archive settings
-app.put('/api/admin/archive/settings', requireAdmin, (req, res) => {
-  const current = queryOne(`SELECT ArchiveSettings FROM AppSettings WHERE SettingKey = 'SYSTEM_SETTINGS'`);
+app.put('/api/admin/archive/settings', requireAdmin, async (req, res) => {
+  const current = await queryOneAsync(`SELECT ArchiveSettings FROM AppSettings WHERE SettingKey = 'SYSTEM_SETTINGS'`);
   let existing = {};
   try { existing = JSON.parse(current?.ArchiveSettings || '{}'); } catch {}
   const merged = { ...existing, ...req.body };
-  run(`UPDATE AppSettings SET ArchiveSettings = ? WHERE SettingKey = 'SYSTEM_SETTINGS'`, [JSON.stringify(merged)]);
+  await runAsync(`UPDATE AppSettings SET ArchiveSettings = ? WHERE SettingKey = 'SYSTEM_SETTINGS'`, [JSON.stringify(merged)]);
   res.json({ message: 'Archive settings saved' });
 });
 
 // Preview what would be archived
-app.get('/api/admin/archive/preview', requireAdmin, (req, res) => {
+app.get('/api/admin/archive/preview', requireAdmin, async (req, res) => {
   const { cutoffDate, includePersonsAfterMonths, includeCliniciansAfterMonths } = req.query;
   if (!cutoffDate) return res.status(400).json({ error: 'cutoffDate required' });
 
-  const tests = queryOne(`SELECT COUNT(*) as count FROM AODTest WHERE TestDate < ?`, [cutoffDate]);
-  const training = queryOne(`SELECT COUNT(*) as count FROM TrainingRecord WHERE TrainingDate < ?`, [cutoffDate]);
-  const checks = queryOne(`SELECT COUNT(*) as count FROM ComplianceCheck WHERE CreatedAt < ?`, [cutoffDate]);
-  const events = queryOne(`SELECT COUNT(*) as count FROM PatientEvent WHERE EventDate < ?`, [cutoffDate]);
+  const tests = await queryOneAsync(`SELECT COUNT(*) as count FROM AODTest WHERE TestDate < ?`, [cutoffDate]);
+  const training = await queryOneAsync(`SELECT COUNT(*) as count FROM TrainingRecord WHERE TrainingDate < ?`, [cutoffDate]);
+  const checks = await queryOneAsync(`SELECT COUNT(*) as count FROM ComplianceCheck WHERE CreatedAt < ?`, [cutoffDate]);
+  const events = await queryOneAsync(`SELECT COUNT(*) as count FROM PatientEvent WHERE EventDate < ?`, [cutoffDate]);
 
   let persons = { count: 0 };
   let clinicians = { count: 0 };
@@ -9948,7 +9965,7 @@ app.get('/api/admin/archive/preview', requireAdmin, (req, res) => {
     const personCutoff = new Date();
     personCutoff.setMonth(personCutoff.getMonth() - parseInt(includePersonsAfterMonths));
     const personCutoffStr = personCutoff.toISOString().slice(0, 10);
-    persons = queryOne(`SELECT COUNT(*) as count FROM Person p WHERE p.IsActive = 1
+    persons = await queryOneAsync(`SELECT COUNT(*) as count FROM Person p WHERE p.IsActive = 1
       AND NOT EXISTS (SELECT 1 FROM AODTest t WHERE t.PersonID = p.PersonID AND t.TestDate >= ?)
       AND NOT EXISTS (SELECT 1 FROM PatientEvent pe WHERE pe.PersonID = p.PersonID AND pe.EventDate >= ?)`,
       [personCutoffStr, personCutoffStr]);
@@ -9957,7 +9974,7 @@ app.get('/api/admin/archive/preview', requireAdmin, (req, res) => {
     const clinCutoff = new Date();
     clinCutoff.setMonth(clinCutoff.getMonth() - parseInt(includeCliniciansAfterMonths));
     const clinCutoffStr = clinCutoff.toISOString().slice(0, 10);
-    clinicians = queryOne(`SELECT COUNT(*) as count FROM Clinician c WHERE c.IsActive = 1
+    clinicians = await queryOneAsync(`SELECT COUNT(*) as count FROM Clinician c WHERE c.IsActive = 1
       AND NOT EXISTS (SELECT 1 FROM AODTest t WHERE t.ClinicianID = c.ClinicianID AND t.TestDate >= ?)`,
       [clinCutoffStr]);
   }
@@ -9974,54 +9991,54 @@ app.get('/api/admin/archive/preview', requireAdmin, (req, res) => {
 });
 
 // Run archive job
-app.post('/api/admin/archive/run', requireAdmin, (req, res) => {
+app.post('/api/admin/archive/run', requireAdmin, async (req, res) => {
   const { cutoffDate, includePersonsAfterMonths, includeCliniciansAfterMonths, note } = req.body;
   if (!cutoffDate) return res.status(400).json({ error: 'cutoffDate required' });
 
   let testsArchived = 0, trainingArchived = 0, eventsArchived = 0, personsArchived = 0, cliniciansArchived = 0;
 
   try {
-    const jobResult = run(`INSERT INTO ArchiveJob (CutoffDate, ArchivedBy, Note) VALUES (?, ?, ?)`,
+    const jobResult = await runAsync(`INSERT INTO ArchiveJob (CutoffDate, ArchivedBy, Note) VALUES (?, ?, ?)`,
       [cutoffDate, 'admin', note || null]);
     const jobId = jobResult.lastInsertRowid;
 
     // Archive AOD Tests
-    const testRows = query(`SELECT * FROM AODTest WHERE TestDate < ?`, [cutoffDate]);
+    const testRows = await queryAsync(`SELECT * FROM AODTest WHERE TestDate < ?`, [cutoffDate]);
     for (const row of testRows) {
-      run(`INSERT INTO ArchivedTest (JobID, OriginalID, Data) VALUES (?, ?, ?)`,
+      await runAsync(`INSERT INTO ArchivedTest (JobID, OriginalID, Data) VALUES (?, ?, ?)`,
         [jobId, row.TestID, JSON.stringify(row)]);
-      run(`DELETE FROM NonNegativeRecord WHERE TestID = ?`, [row.TestID]);
-      run(`DELETE FROM PendingResult WHERE TestID = ?`, [row.TestID]);
-      run(`DELETE FROM AODTest WHERE TestID = ?`, [row.TestID]);
+      await runAsync(`DELETE FROM NonNegativeRecord WHERE TestID = ?`, [row.TestID]);
+      await runAsync(`DELETE FROM PendingResult WHERE TestID = ?`, [row.TestID]);
+      await runAsync(`DELETE FROM AODTest WHERE TestID = ?`, [row.TestID]);
       testsArchived++;
     }
 
     // Archive Training Records
-    const trainingRows = query(`SELECT * FROM TrainingRecord WHERE TrainingDate < ?`, [cutoffDate]);
+    const trainingRows = await queryAsync(`SELECT * FROM TrainingRecord WHERE TrainingDate < ?`, [cutoffDate]);
     for (const row of trainingRows) {
-      run(`INSERT INTO ArchivedTraining (JobID, OriginalID, RecordType, Data) VALUES (?, ?, 'TrainingRecord', ?)`,
+      await runAsync(`INSERT INTO ArchivedTraining (JobID, OriginalID, RecordType, Data) VALUES (?, ?, 'TrainingRecord', ?)`,
         [jobId, row.TrainingID, JSON.stringify(row)]);
-      run(`DELETE FROM TrainingRecord WHERE TrainingID = ?`, [row.TrainingID]);
+      await runAsync(`DELETE FROM TrainingRecord WHERE TrainingID = ?`, [row.TrainingID]);
       trainingArchived++;
     }
 
     // Archive Compliance Checks
-    const checkRows = query(`SELECT * FROM ComplianceCheck WHERE CreatedAt < ?`, [cutoffDate]);
+    const checkRows = await queryAsync(`SELECT * FROM ComplianceCheck WHERE CreatedAt < ?`, [cutoffDate]);
     for (const row of checkRows) {
-      const completions = query(`SELECT * FROM CheckCompletion WHERE CheckID = ?`, [row.CheckID]);
-      run(`INSERT INTO ArchivedTraining (JobID, OriginalID, RecordType, Data) VALUES (?, ?, 'ComplianceCheck', ?)`,
+      const completions = await queryAsync(`SELECT * FROM CheckCompletion WHERE CheckID = ?`, [row.CheckID]);
+      await runAsync(`INSERT INTO ArchivedTraining (JobID, OriginalID, RecordType, Data) VALUES (?, ?, 'ComplianceCheck', ?)`,
         [jobId, row.CheckID, JSON.stringify({ check: row, completions })]);
-      run(`DELETE FROM CheckCompletion WHERE CheckID = ?`, [row.CheckID]);
-      run(`DELETE FROM ComplianceCheck WHERE CheckID = ?`, [row.CheckID]);
+      await runAsync(`DELETE FROM CheckCompletion WHERE CheckID = ?`, [row.CheckID]);
+      await runAsync(`DELETE FROM ComplianceCheck WHERE CheckID = ?`, [row.CheckID]);
       trainingArchived++;
     }
 
     // Archive Patient Events
-    const eventRows = query(`SELECT * FROM PatientEvent WHERE EventDate < ?`, [cutoffDate]);
+    const eventRows = await queryAsync(`SELECT * FROM PatientEvent WHERE EventDate < ?`, [cutoffDate]);
     for (const row of eventRows) {
-      run(`INSERT INTO ArchivedPatientEvent (JobID, OriginalID, Data) VALUES (?, ?, ?)`,
+      await runAsync(`INSERT INTO ArchivedPatientEvent (JobID, OriginalID, Data) VALUES (?, ?, ?)`,
         [jobId, row.EventID, JSON.stringify(row)]);
-      run(`DELETE FROM PatientEvent WHERE EventID = ?`, [row.EventID]);
+      await runAsync(`DELETE FROM PatientEvent WHERE EventID = ?`, [row.EventID]);
       eventsArchived++;
     }
 
@@ -10030,16 +10047,16 @@ app.post('/api/admin/archive/run', requireAdmin, (req, res) => {
       const personCutoff = new Date();
       personCutoff.setMonth(personCutoff.getMonth() - parseInt(includePersonsAfterMonths));
       const personCutoffStr = personCutoff.toISOString().slice(0, 10);
-      const personRows = query(`SELECT p.*, e.CompanyName as EmployerName FROM Person p
+      const personRows = await queryAsync(`SELECT p.*, e.CompanyName as EmployerName FROM Person p
         LEFT JOIN Employer e ON p.EmployerID = e.EmployerID
         WHERE p.IsActive = 1
         AND NOT EXISTS (SELECT 1 FROM AODTest t WHERE t.PersonID = p.PersonID AND t.TestDate >= ?)
         AND NOT EXISTS (SELECT 1 FROM PatientEvent pe WHERE pe.PersonID = p.PersonID AND pe.EventDate >= ?)`,
         [personCutoffStr, personCutoffStr]);
       for (const row of personRows) {
-        run(`INSERT INTO ArchivedPerson (JobID, OriginalID, Reason, Data) VALUES (?, ?, 'inactivity', ?)`,
+        await runAsync(`INSERT INTO ArchivedPerson (JobID, OriginalID, Reason, Data) VALUES (?, ?, 'inactivity', ?)`,
           [jobId, row.PersonID, JSON.stringify(row)]);
-        run(`UPDATE Person SET IsActive = 0 WHERE PersonID = ?`, [row.PersonID]);
+        await runAsync(`UPDATE Person SET IsActive = 0 WHERE PersonID = ?`, [row.PersonID]);
         personsArchived++;
       }
     }
@@ -10049,22 +10066,22 @@ app.post('/api/admin/archive/run', requireAdmin, (req, res) => {
       const clinCutoff = new Date();
       clinCutoff.setMonth(clinCutoff.getMonth() - parseInt(includeCliniciansAfterMonths));
       const clinCutoffStr = clinCutoff.toISOString().slice(0, 10);
-      const clinRows = query(`SELECT * FROM User WHERE IsClinician = 1 AND IsActive = 1
+      const clinRows = await queryAsync(`SELECT * FROM User WHERE IsClinician = 1 AND IsActive = 1
         AND NOT EXISTS (SELECT 1 FROM AODTest t WHERE t.ClinicianID = User.UserID AND t.TestDate >= ?)`,
         [clinCutoffStr]);
       for (const row of clinRows) {
-        run(`INSERT INTO ArchivedClinician (JobID, OriginalID, Reason, Data) VALUES (?, ?, 'inactivity', ?)`,
+        await runAsync(`INSERT INTO ArchivedClinician (JobID, OriginalID, Reason, Data) VALUES (?, ?, 'inactivity', ?)`,
           [jobId, row.UserID, JSON.stringify(row)]);
-        run(`UPDATE User SET IsActive = 0 WHERE UserID = ?`, [row.UserID]);
-        logAudit(null, 'ARCHIVE', 'Clinician', row.UserID, `Auto-archived clinician: ${row.FullName} (inactivity)`);
+        await runAsync(`UPDATE User SET IsActive = 0 WHERE UserID = ?`, [row.UserID]);
+        await logAudit(null, 'ARCHIVE', 'Clinician', row.UserID, `Auto-archived clinician: ${row.FullName} (inactivity)`);
         cliniciansArchived++;
       }
     }
 
-    run(`UPDATE ArchiveJob SET TestsArchived=?, TrainingArchived=?, EventsArchived=?, PersonsArchived=?, CliniciansArchived=? WHERE JobID=?`,
+    await runAsync(`UPDATE ArchiveJob SET TestsArchived=?, TrainingArchived=?, EventsArchived=?, PersonsArchived=?, CliniciansArchived=? WHERE JobID=?`,
       [testsArchived, trainingArchived, eventsArchived, personsArchived, cliniciansArchived, jobId]);
 
-    logAudit(null, 'ARCHIVE', 'System', jobId, `Archive job completed: ${testsArchived} tests, ${trainingArchived} training/checks, ${eventsArchived} events, ${personsArchived} persons, ${cliniciansArchived} clinicians`);
+    await logAudit(null, 'ARCHIVE', 'System', jobId, `Archive job completed: ${testsArchived} tests, ${trainingArchived} training/checks, ${eventsArchived} events, ${personsArchived} persons, ${cliniciansArchived} clinicians`);
 
     res.json({ jobId, testsArchived, trainingArchived, eventsArchived, personsArchived, cliniciansArchived });
   } catch (err) {
@@ -10074,57 +10091,57 @@ app.post('/api/admin/archive/run', requireAdmin, (req, res) => {
 });
 
 // Get archive history (list of jobs)
-app.get('/api/admin/archive/jobs', requireAdmin, (req, res) => {
-  res.json(query(`SELECT * FROM ArchiveJob ORDER BY ArchivedAt DESC LIMIT 50`));
+app.get('/api/admin/archive/jobs', requireAdmin, async (req, res) => {
+  res.json(await queryAsync(`SELECT * FROM ArchiveJob ORDER BY ArchivedAt DESC LIMIT 50`));
 });
 
 // Browse archived data by type
-app.get('/api/admin/archive/data', requireAdmin, (req, res) => {
+app.get('/api/admin/archive/data', requireAdmin, async (req, res) => {
   const { type, page = 1, limit = 50, search = '' } = req.query;
   const offset = (parseInt(page) - 1) * parseInt(limit);
   const searchLike = `%${search}%`;
 
   if (type === 'tests') {
-    const rows = query(`SELECT a.*, j.ArchivedAt as JobArchivedAt FROM ArchivedTest a LEFT JOIN ArchiveJob j ON a.JobID = j.JobID
+    const rows = await queryAsync(`SELECT a.*, j.ArchivedAt as JobArchivedAt FROM ArchivedTest a LEFT JOIN ArchiveJob j ON a.JobID = j.JobID
       WHERE a.RestoredAt IS NULL AND (a.Data LIKE ? OR CAST(a.OriginalID AS TEXT) LIKE ?)
       ORDER BY a.ArchiveID DESC LIMIT ? OFFSET ?`, [searchLike, searchLike, parseInt(limit), offset]);
-    const total = queryOne(`SELECT COUNT(*) as c FROM ArchivedTest WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
+    const total = await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedTest WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
     return res.json({ rows: rows.map(r => ({ ...r, Parsed: tryParse(r.Data) })), total: total?.c || 0 });
   }
   if (type === 'training') {
-    const rows = query(`SELECT a.*, j.ArchivedAt as JobArchivedAt FROM ArchivedTraining a LEFT JOIN ArchiveJob j ON a.JobID = j.JobID
+    const rows = await queryAsync(`SELECT a.*, j.ArchivedAt as JobArchivedAt FROM ArchivedTraining a LEFT JOIN ArchiveJob j ON a.JobID = j.JobID
       WHERE a.RestoredAt IS NULL AND (a.Data LIKE ? OR CAST(a.OriginalID AS TEXT) LIKE ?)
       ORDER BY a.ArchiveID DESC LIMIT ? OFFSET ?`, [searchLike, searchLike, parseInt(limit), offset]);
-    const total = queryOne(`SELECT COUNT(*) as c FROM ArchivedTraining WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
+    const total = await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedTraining WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
     return res.json({ rows: rows.map(r => ({ ...r, Parsed: tryParse(r.Data) })), total: total?.c || 0 });
   }
   if (type === 'events') {
-    const rows = query(`SELECT a.*, j.ArchivedAt as JobArchivedAt FROM ArchivedPatientEvent a LEFT JOIN ArchiveJob j ON a.JobID = j.JobID
+    const rows = await queryAsync(`SELECT a.*, j.ArchivedAt as JobArchivedAt FROM ArchivedPatientEvent a LEFT JOIN ArchiveJob j ON a.JobID = j.JobID
       WHERE a.RestoredAt IS NULL AND (a.Data LIKE ? OR CAST(a.OriginalID AS TEXT) LIKE ?)
       ORDER BY a.ArchiveID DESC LIMIT ? OFFSET ?`, [searchLike, searchLike, parseInt(limit), offset]);
-    const total = queryOne(`SELECT COUNT(*) as c FROM ArchivedPatientEvent WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
+    const total = await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedPatientEvent WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
     return res.json({ rows: rows.map(r => ({ ...r, Parsed: tryParse(r.Data) })), total: total?.c || 0 });
   }
   if (type === 'persons') {
-    const rows = query(`SELECT * FROM ArchivedPerson WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)
+    const rows = await queryAsync(`SELECT * FROM ArchivedPerson WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)
       ORDER BY ArchiveID DESC LIMIT ? OFFSET ?`, [searchLike, searchLike, parseInt(limit), offset]);
-    const total = queryOne(`SELECT COUNT(*) as c FROM ArchivedPerson WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
+    const total = await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedPerson WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
     return res.json({ rows: rows.map(r => ({ ...r, Parsed: tryParse(r.Data) })), total: total?.c || 0 });
   }
   if (type === 'clinicians') {
-    const rows = query(`SELECT * FROM ArchivedClinician WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)
+    const rows = await queryAsync(`SELECT * FROM ArchivedClinician WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)
       ORDER BY ArchiveID DESC LIMIT ? OFFSET ?`, [searchLike, searchLike, parseInt(limit), offset]);
-    const total = queryOne(`SELECT COUNT(*) as c FROM ArchivedClinician WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
+    const total = await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedClinician WHERE RestoredAt IS NULL AND (Data LIKE ? OR CAST(OriginalID AS TEXT) LIKE ?)`, [searchLike, searchLike]);
     return res.json({ rows: rows.map(r => ({ ...r, Parsed: tryParse(r.Data) })), total: total?.c || 0 });
   }
 
   // Summary counts
   const counts = {
-    tests: queryOne(`SELECT COUNT(*) as c FROM ArchivedTest WHERE RestoredAt IS NULL`)?.c || 0,
-    training: queryOne(`SELECT COUNT(*) as c FROM ArchivedTraining WHERE RestoredAt IS NULL`)?.c || 0,
-    events: queryOne(`SELECT COUNT(*) as c FROM ArchivedPatientEvent WHERE RestoredAt IS NULL`)?.c || 0,
-    persons: queryOne(`SELECT COUNT(*) as c FROM ArchivedPerson WHERE RestoredAt IS NULL`)?.c || 0,
-    clinicians: queryOne(`SELECT COUNT(*) as c FROM ArchivedClinician WHERE RestoredAt IS NULL`)?.c || 0,
+    tests: (await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedTest WHERE RestoredAt IS NULL`))?.c || 0,
+    training: (await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedTraining WHERE RestoredAt IS NULL`))?.c || 0,
+    events: (await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedPatientEvent WHERE RestoredAt IS NULL`))?.c || 0,
+    persons: (await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedPerson WHERE RestoredAt IS NULL`))?.c || 0,
+    clinicians: (await queryOneAsync(`SELECT COUNT(*) as c FROM ArchivedClinician WHERE RestoredAt IS NULL`))?.c || 0,
   };
   res.json(counts);
 });
@@ -10132,59 +10149,59 @@ app.get('/api/admin/archive/data', requireAdmin, (req, res) => {
 function tryParse(str) { try { return JSON.parse(str); } catch { return null; } }
 
 // Restore an archived record
-app.post('/api/admin/archive/restore', requireAdmin, (req, res) => {
+app.post('/api/admin/archive/restore', requireAdmin, async (req, res) => {
   const { type, archiveId } = req.body;
   if (!type || !archiveId) return res.status(400).json({ error: 'type and archiveId required' });
   try {
     if (type === 'test') {
-      const row = queryOne(`SELECT * FROM ArchivedTest WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
+      const row = await queryOneAsync(`SELECT * FROM ArchivedTest WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
       if (!row) return res.status(404).json({ error: 'Not found' });
       const d = tryParse(row.Data);
       if (!d) return res.status(400).json({ error: 'Corrupt archive data' });
       // Re-insert (omit TestID so SQLite auto-assigns a new one to avoid PK conflict)
       const cols = Object.keys(d).filter(k => k !== 'TestID').join(', ');
       const vals = Object.keys(d).filter(k => k !== 'TestID').map(() => '?').join(', ');
-      run(`INSERT INTO AODTest (${cols}) VALUES (${vals})`, Object.keys(d).filter(k => k !== 'TestID').map(k => d[k]));
-      run(`UPDATE ArchivedTest SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
+      await runAsync(`INSERT INTO AODTest (${cols}) VALUES (${vals})`, Object.keys(d).filter(k => k !== 'TestID').map(k => d[k]));
+      await runAsync(`UPDATE ArchivedTest SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
       return res.json({ message: 'Test restored' });
     }
     if (type === 'person') {
-      const row = queryOne(`SELECT * FROM ArchivedPerson WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
+      const row = await queryOneAsync(`SELECT * FROM ArchivedPerson WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
       if (!row) return res.status(404).json({ error: 'Not found' });
-      run(`UPDATE Person SET IsActive = 1 WHERE PersonID = ?`, [row.OriginalID]);
-      run(`UPDATE ArchivedPerson SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
+      await runAsync(`UPDATE Person SET IsActive = 1 WHERE PersonID = ?`, [row.OriginalID]);
+      await runAsync(`UPDATE ArchivedPerson SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
       return res.json({ message: 'Person restored' });
     }
     if (type === 'clinician') {
-      const row = queryOne(`SELECT * FROM ArchivedClinician WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
+      const row = await queryOneAsync(`SELECT * FROM ArchivedClinician WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
       if (!row) return res.status(404).json({ error: 'Not found' });
-      run(`UPDATE User SET IsActive = 1 WHERE UserID = ? AND IsClinician = 1`, [row.OriginalID]);
-      run(`UPDATE ArchivedClinician SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
-      logAudit(null, 'RESTORE', 'Clinician', row.OriginalID, `Restored clinician from archive`);
+      await runAsync(`UPDATE User SET IsActive = 1 WHERE UserID = ? AND IsClinician = 1`, [row.OriginalID]);
+      await runAsync(`UPDATE ArchivedClinician SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
+      await logAudit(null, 'RESTORE', 'Clinician', row.OriginalID, `Restored clinician from archive`);
       return res.json({ message: 'Clinician restored' });
     }
     if (type === 'event') {
-      const row = queryOne(`SELECT * FROM ArchivedPatientEvent WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
+      const row = await queryOneAsync(`SELECT * FROM ArchivedPatientEvent WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
       if (!row) return res.status(404).json({ error: 'Not found' });
       const d = tryParse(row.Data);
       if (!d) return res.status(400).json({ error: 'Corrupt archive data' });
       const cols = Object.keys(d).filter(k => k !== 'EventID').join(', ');
       const vals = Object.keys(d).filter(k => k !== 'EventID').map(() => '?').join(', ');
-      run(`INSERT INTO PatientEvent (${cols}) VALUES (${vals})`, Object.keys(d).filter(k => k !== 'EventID').map(k => d[k]));
-      run(`UPDATE ArchivedPatientEvent SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
+      await runAsync(`INSERT INTO PatientEvent (${cols}) VALUES (${vals})`, Object.keys(d).filter(k => k !== 'EventID').map(k => d[k]));
+      await runAsync(`UPDATE ArchivedPatientEvent SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
       return res.json({ message: 'Event restored' });
     }
     if (type === 'training') {
-      const row = queryOne(`SELECT * FROM ArchivedTraining WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
+      const row = await queryOneAsync(`SELECT * FROM ArchivedTraining WHERE ArchiveID = ? AND RestoredAt IS NULL`, [archiveId]);
       if (!row) return res.status(404).json({ error: 'Not found' });
       const d = tryParse(row.Data);
       if (!d) return res.status(400).json({ error: 'Corrupt archive data' });
       if (row.RecordType === 'TrainingRecord') {
         const cols = Object.keys(d).filter(k => k !== 'RecordID').join(', ');
         const vals = Object.keys(d).filter(k => k !== 'RecordID').map(() => '?').join(', ');
-        run(`INSERT INTO TrainingRecord (${cols}) VALUES (${vals})`, Object.keys(d).filter(k => k !== 'RecordID').map(k => d[k]));
+        await runAsync(`INSERT INTO TrainingRecord (${cols}) VALUES (${vals})`, Object.keys(d).filter(k => k !== 'RecordID').map(k => d[k]));
       }
-      run(`UPDATE ArchivedTraining SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
+      await runAsync(`UPDATE ArchivedTraining SET RestoredAt = CURRENT_TIMESTAMP WHERE ArchiveID = ?`, [archiveId]);
       return res.json({ message: 'Training record restored' });
     }
     return res.status(400).json({ error: 'Unknown type' });
@@ -10194,11 +10211,11 @@ app.post('/api/admin/archive/restore', requireAdmin, (req, res) => {
 });
 
 // Get archived persons selection helpers
-app.get('/api/admin/archive/persons-eligible', requireAdmin, (req, res) => {
+app.get('/api/admin/archive/persons-eligible', requireAdmin, async (req, res) => {
   const { mode, employerId, inactiveMonths } = req.query;
   let rows = [];
   if (mode === 'employer' && employerId) {
-    rows = query(`SELECT p.PersonID, p.FullName, p.BadgeNumber, e.CompanyName as EmployerName,
+    rows = await queryAsync(`SELECT p.PersonID, p.FullName, p.BadgeNumber, e.CompanyName as EmployerName,
       (SELECT MAX(TestDate) FROM AODTest WHERE PersonID = p.PersonID) as LastTest,
       (SELECT MAX(EventDate) FROM PatientEvent WHERE PersonID = p.PersonID) as LastEvent
       FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID
@@ -10207,7 +10224,7 @@ app.get('/api/admin/archive/persons-eligible', requireAdmin, (req, res) => {
     const cutoff = new Date();
     cutoff.setMonth(cutoff.getMonth() - parseInt(inactiveMonths));
     const cutoffStr = cutoff.toISOString().slice(0, 10);
-    rows = query(`SELECT p.PersonID, p.FullName, p.BadgeNumber, e.CompanyName as EmployerName,
+    rows = await queryAsync(`SELECT p.PersonID, p.FullName, p.BadgeNumber, e.CompanyName as EmployerName,
       (SELECT MAX(TestDate) FROM AODTest WHERE PersonID = p.PersonID) as LastTest,
       (SELECT MAX(EventDate) FROM PatientEvent WHERE PersonID = p.PersonID) as LastEvent
       FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID
@@ -10216,7 +10233,7 @@ app.get('/api/admin/archive/persons-eligible', requireAdmin, (req, res) => {
       AND (SELECT MAX(EventDate) FROM PatientEvent WHERE PersonID = p.PersonID) < ? OR (SELECT MAX(EventDate) FROM PatientEvent WHERE PersonID = p.PersonID) IS NULL
       ORDER BY p.FullName`, [cutoffStr, cutoffStr]);
   } else {
-    rows = query(`SELECT p.PersonID, p.FullName, p.BadgeNumber, e.CompanyName as EmployerName,
+    rows = await queryAsync(`SELECT p.PersonID, p.FullName, p.BadgeNumber, e.CompanyName as EmployerName,
       (SELECT MAX(TestDate) FROM AODTest WHERE PersonID = p.PersonID) as LastTest,
       (SELECT MAX(EventDate) FROM PatientEvent WHERE PersonID = p.PersonID) as LastEvent
       FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID
@@ -10226,30 +10243,30 @@ app.get('/api/admin/archive/persons-eligible', requireAdmin, (req, res) => {
 });
 
 // Archive selected persons manually
-app.post('/api/admin/archive/persons', requireAdmin, (req, res) => {
+app.post('/api/admin/archive/persons', requireAdmin, async (req, res) => {
   const { personIds, reason } = req.body;
   if (!Array.isArray(personIds) || !personIds.length) return res.status(400).json({ error: 'personIds required' });
   let count = 0;
   for (const id of personIds) {
-    const p = queryOne(`SELECT p.*, e.CompanyName as EmployerName FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID WHERE p.PersonID = ?`, [id]);
+    const p = await queryOneAsync(`SELECT p.*, e.CompanyName as EmployerName FROM Person p LEFT JOIN Employer e ON p.EmployerID = e.EmployerID WHERE p.PersonID = ?`, [id]);
     if (!p || !p.IsActive) continue;
-    run(`INSERT INTO ArchivedPerson (OriginalID, Reason, Data) VALUES (?, ?, ?)`, [p.PersonID, reason || 'manual', JSON.stringify(p)]);
-    run(`UPDATE Person SET IsActive = 0 WHERE PersonID = ?`, [id]);
+    await runAsync(`INSERT INTO ArchivedPerson (OriginalID, Reason, Data) VALUES (?, ?, ?)`, [p.PersonID, reason || 'manual', JSON.stringify(p)]);
+    await runAsync(`UPDATE Person SET IsActive = 0 WHERE PersonID = ?`, [id]);
     count++;
   }
   res.json({ archived: count });
 });
 
 // Archive selected clinicians manually (clinicianIds are UserIDs of IsClinician=1 users)
-app.post('/api/admin/archive/clinicians', requireAdmin, (req, res) => {
+app.post('/api/admin/archive/clinicians', requireAdmin, async (req, res) => {
   const { clinicianIds, reason } = req.body;
   if (!Array.isArray(clinicianIds) || !clinicianIds.length) return res.status(400).json({ error: 'clinicianIds required' });
   let count = 0;
   for (const id of clinicianIds) {
-    const u = queryOne(`SELECT * FROM User WHERE UserID = ? AND IsClinician = 1`, [id]);
+    const u = await queryOneAsync(`SELECT * FROM User WHERE UserID = ? AND IsClinician = 1`, [id]);
     if (!u || !u.IsActive) continue;
-    run(`UPDATE User SET IsActive = 0 WHERE UserID = ?`, [id]);
-    logAudit(null, 'ARCHIVE', 'Clinician', id, `Admin archived clinician: ${u.FullName} (reason: ${reason || 'manual'})`);
+    await runAsync(`UPDATE User SET IsActive = 0 WHERE UserID = ?`, [id]);
+    await logAudit(null, 'ARCHIVE', 'Clinician', id, `Admin archived clinician: ${u.FullName} (reason: ${reason || 'manual'})`);
     count++;
   }
   res.json({ archived: count });
@@ -10301,7 +10318,7 @@ async function createDatabaseBackup(label = '') {
 
   const st = statSync(outZip);
   logger.info('Database backup created', { file: base + '.7z', size: st.size, label: safe || null });
-  logAudit(null, 'BACKUP', 'Database', null, `Backup: ${base}.7z${safe ? ` (${safe})` : ''}`);
+  await logAudit(null, 'BACKUP', 'Database', null, `Backup: ${base}.7z${safe ? ` (${safe})` : ''}`);
   return { name: base + '.7z', size: st.size, createdAt: now.toISOString() };
 }
 
@@ -10380,14 +10397,14 @@ app.get('/api/admin/backups/:filename/download', adminAuth, (req, res) => {
 });
 
 // Delete a backup file
-app.delete('/api/admin/backups/:filename', adminAuth, (req, res) => {
+app.delete('/api/admin/backups/:filename', adminAuth, async (req, res) => {
   try {
     const name = req.params.filename.replace(/\.\./g, '');
     const filePath = join(BACKUPS_DIR, name);
     if (!existsSync(filePath)) return res.status(404).json({ error: 'File not found' });
     unlinkSync(filePath);
     logger.info('Backup deleted', { file: name });
-    logAudit(null, 'DELETE', 'Backup', null, `Backup deleted: ${name}`);
+    await logAudit(null, 'DELETE', 'Backup', null, `Backup deleted: ${name}`);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -10483,7 +10500,7 @@ app.post('/api/admin/import/:type', adminAuth, importUpload.single('file'), asyn
       : importPatientWorkbook(req.file.buffer, { dryRun });
 
     if (!dryRun) {
-      logAudit(null, 'IMPORT', type === 'aod' ? 'AODTest' : 'PatientEvent', null,
+      await logAudit(null, 'IMPORT', type === 'aod' ? 'AODTest' : 'PatientEvent', null,
         `Excel import (${req.file.originalname}): +${stats.inserted}, ${stats.duplicates} dup`);
     }
     res.json({ ...stats, backup, fileName: req.file.originalname });
@@ -10530,7 +10547,7 @@ const BULK_ENTITIES = {
 };
 
 // GET /api/admin/bulk/:entity?search=&limit=&offset=
-app.get('/api/admin/bulk/:entity', adminAuth, (req, res) => {
+app.get('/api/admin/bulk/:entity', adminAuth, async (req, res) => {
   const cfg = BULK_ENTITIES[req.params.entity];
   if (!cfg) return res.status(400).json({ error: 'Unknown entity' });
   const limit = Math.min(parseInt(req.query.limit || '100', 10), 1000);
@@ -10545,8 +10562,8 @@ app.get('/api/admin/bulk/:entity', adminAuth, (req, res) => {
   }
   const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
   try {
-    const total = queryOne(`SELECT COUNT(*) c FROM ${cfg.table} ${whereSql}`, params).c;
-    const rows = query(
+    const total = (await queryOneAsync(`SELECT COUNT(*) c FROM ${cfg.table} ${whereSql}`, params)).c;
+    const rows = await queryAsync(
       `SELECT * FROM ${cfg.table} ${whereSql} ORDER BY ${cfg.order} LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
@@ -10586,10 +10603,10 @@ app.post('/api/admin/bulk/:entity/update', adminAuth, async (req, res) => {
       const assigns = cols.map(c => `${c}=?`).join(', ');
       const upd = cfg.hasUpdatedAt ? `${assigns}, UpdatedAt=CURRENT_TIMESTAMP` : assigns;
       const vals = cols.map(c => w.set[c]);
-      run(`UPDATE ${cfg.table} SET ${upd} WHERE ${cfg.pk}=?`, [...vals, w.id]);
+      await runAsync(`UPDATE ${cfg.table} SET ${upd} WHERE ${cfg.pk}=?`, [...vals, w.id]);
       updated++;
     }
-    logAudit(null, 'BULK_UPDATE', cfg.table, null, `Bulk update ${updated} rows (${req.params.entity})`);
+    await logAudit(null, 'BULK_UPDATE', cfg.table, null, `Bulk update ${updated} rows (${req.params.entity})`);
     res.json({ updated, backup });
   } catch (err) {
     logger.error('Bulk update failed', { entity: req.params.entity, error: err.message });
@@ -10609,9 +10626,9 @@ app.post('/api/admin/bulk/:entity/delete', adminAuth, async (req, res) => {
     pruneBackups();
     let deleted = 0;
     for (const id of ids) {
-      try { run(`DELETE FROM ${cfg.table} WHERE ${cfg.pk}=?`, [id]); deleted++; } catch {}
+      try { await runAsync(`DELETE FROM ${cfg.table} WHERE ${cfg.pk}=?`, [id]); deleted++; } catch {}
     }
-    logAudit(null, 'BULK_DELETE', cfg.table, null, `Bulk delete ${deleted} rows (${req.params.entity})`);
+    await logAudit(null, 'BULK_DELETE', cfg.table, null, `Bulk delete ${deleted} rows (${req.params.entity})`);
     res.json({ deleted, backup });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -10634,7 +10651,7 @@ function getQuarterRange(year, quarter) {
 }
 
 // GET /api/reports/quarterly?year=2026&quarter=Q2
-app.get('/api/reports/quarterly', (req, res) => {
+app.get('/api/reports/quarterly', async (req, res) => {
   try {
     const year    = parseInt(req.query.year)    || new Date().getFullYear();
     const quarter = (req.query.quarter || 'Q1').toUpperCase();
@@ -10660,7 +10677,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     `;
 
     // --- 1. Totals by category ---
-    const byCategory = query(`
+    const byCategory = await queryAsync(`
       SELECT
         ${catSQL} AS Category,
         COUNT(*) AS TotalTests,
@@ -10686,7 +10703,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     `, [startDate, endDate]);
 
     // --- 2. Grand totals ---
-    const totals = query(`
+    const totals = await queryAsync(`
       SELECT
         COUNT(*) AS TotalTests,
         SUM(CASE WHEN t.FinalDrugOutcome = 'Negative' OR (t.OralUndertaken = 0 AND t.UrineUndertaken = 0) THEN 1 ELSE 0 END) AS DrugNegative,
@@ -10702,7 +10719,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     `, [startDate, endDate]);
 
     // --- 3. DNA / Did Not Attend ---
-    const dna = query(`
+    const dna = await queryAsync(`
       SELECT COUNT(*) AS DNACount, COUNT(DISTINCT t.PersonID) AS DNAUnique
       FROM AODTest t
       JOIN TestType tt ON t.TestTypeID = tt.TestTypeID
@@ -10710,7 +10727,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     `, [startDate, endDate]);
 
     // --- 4. Non-negative detail list (drug) ---
-    const nonNegList = query(`
+    const nonNegList = await queryAsync(`
       SELECT
         t.TestDate, t.TestTime,
         p.FullName AS Name, p.DateOfBirth,
@@ -10734,7 +10751,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     `, [startDate, endDate]);
 
     // --- 5. BAC positive list ---
-    const bacPosList = query(`
+    const bacPosList = await queryAsync(`
       SELECT
         t.TestDate, t.TestTime,
         p.FullName AS Name,
@@ -10754,7 +10771,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     `, [startDate, endDate]);
 
     // --- 6. For Cause detail ---
-    const causeList = query(`
+    const causeList = await queryAsync(`
       SELECT
         t.TestDate, t.TestTime,
         p.FullName AS Name, p.DateOfBirth,
@@ -10774,7 +10791,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     `, [startDate, endDate]);
 
     // --- 7. Pending list ---
-    const pendingList = query(`
+    const pendingList = await queryAsync(`
       SELECT
         t.TestDate, t.TestTime,
         p.FullName AS Name,
@@ -10792,7 +10809,7 @@ app.get('/api/reports/quarterly', (req, res) => {
     `, [startDate, endDate]);
 
     // --- 8. Workforce type breakdown ---
-    const byWorkerType = query(`
+    const byWorkerType = await queryAsync(`
       SELECT
         COALESCE(wt.Name, 'Unknown') AS WorkerType,
         COUNT(*) AS TotalTests,
@@ -10831,7 +10848,7 @@ app.get('/api/reports/quarterly', (req, res) => {
 // ============================================
 
 // GET /api/chemicals - List chemicals with filters
-app.get('/api/chemicals', (req, res) => {
+app.get('/api/chemicals', async (req, res) => {
   try {
     const { location, status, dgClass, search, overdue } = req.query;
     let sql = 'SELECT * FROM Chemical WHERE 1=1';
@@ -10850,7 +10867,7 @@ app.get('/api/chemicals', (req, res) => {
     }
 
     sql += ' ORDER BY Code';
-    const rows = query(sql, params);
+    const rows = await queryAsync(sql, params);
     res.json(rows);
   } catch (err) {
     logger.error('Chemicals list error', { error: err.message });
@@ -10859,9 +10876,9 @@ app.get('/api/chemicals', (req, res) => {
 });
 
 // GET /api/chemicals/:id - Get single chemical
-app.get('/api/chemicals/:id', (req, res) => {
+app.get('/api/chemicals/:id', async (req, res) => {
   try {
-    const row = queryOne('SELECT * FROM Chemical WHERE ChemicalID = ?', [req.params.id]);
+    const row = await queryOneAsync('SELECT * FROM Chemical WHERE ChemicalID = ?', [req.params.id]);
     if (!row) return res.status(404).json({ error: 'Chemical not found' });
     res.json(row);
   } catch (err) {
@@ -10870,15 +10887,15 @@ app.get('/api/chemicals/:id', (req, res) => {
 });
 
 // POST /api/chemicals - Create chemical
-app.post('/api/chemicals', adminAuth, (req, res) => {
+app.post('/api/chemicals', adminAuth, async (req, res) => {
   try {
     const cols = Object.keys(req.body).filter(k => k !== 'ChemicalID');
     const vals = cols.map(c => req.body[c]);
     const placeholders = cols.map(() => '?').join(', ');
     const sql = `INSERT INTO Chemical (${cols.join(', ')}, CreatedAt) VALUES (${placeholders}, CURRENT_TIMESTAMP)`;
-    const result = run(sql, vals);
-    const row = queryOne('SELECT * FROM Chemical WHERE ChemicalID = ?', [result.lastInsertRowid]);
-    logAudit(null, 'CREATE', 'Chemical', result.lastInsertRowid, `Created chemical ${req.body.Code}`);
+    const result = await runAsync(sql, vals);
+    const row = await queryOneAsync('SELECT * FROM Chemical WHERE ChemicalID = ?', [result.lastInsertRowid]);
+    await logAudit(null, 'CREATE', 'Chemical', result.lastInsertRowid, `Created chemical ${req.body.Code}`);
     res.status(201).json(row);
   } catch (err) {
     if (err.message.includes('UNIQUE constraint failed')) {
@@ -10889,16 +10906,16 @@ app.post('/api/chemicals', adminAuth, (req, res) => {
 });
 
 // PUT /api/chemicals/:id - Update chemical
-app.put('/api/chemicals/:id', adminAuth, (req, res) => {
+app.put('/api/chemicals/:id', adminAuth, async (req, res) => {
   try {
     const cols = Object.keys(req.body).filter(k => k !== 'ChemicalID' && k !== 'CreatedAt');
     if (!cols.length) return res.status(400).json({ error: 'No fields to update' });
     const assigns = cols.map(c => `${c}=?`).join(', ');
     const vals = cols.map(c => req.body[c]);
     vals.push(req.params.id);
-    run(`UPDATE Chemical SET ${assigns}, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?`, vals);
-    const row = queryOne('SELECT * FROM Chemical WHERE ChemicalID = ?', [req.params.id]);
-    logAudit(null, 'UPDATE', 'Chemical', req.params.id, `Updated chemical ${row?.Code}`);
+    await runAsync(`UPDATE Chemical SET ${assigns}, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?`, vals);
+    const row = await queryOneAsync('SELECT * FROM Chemical WHERE ChemicalID = ?', [req.params.id]);
+    await logAudit(null, 'UPDATE', 'Chemical', req.params.id, `Updated chemical ${row?.Code}`);
     res.json(row);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -10906,12 +10923,12 @@ app.put('/api/chemicals/:id', adminAuth, (req, res) => {
 });
 
 // DELETE /api/chemicals/:id - Delete chemical
-app.delete('/api/chemicals/:id', adminAuth, (req, res) => {
+app.delete('/api/chemicals/:id', adminAuth, async (req, res) => {
   try {
-    const row = queryOne('SELECT Code FROM Chemical WHERE ChemicalID = ?', [req.params.id]);
+    const row = await queryOneAsync('SELECT Code FROM Chemical WHERE ChemicalID = ?', [req.params.id]);
     if (!row) return res.status(404).json({ error: 'Chemical not found' });
-    run('DELETE FROM Chemical WHERE ChemicalID = ?', [req.params.id]);
-    logAudit(null, 'DELETE', 'Chemical', req.params.id, `Deleted chemical ${row.Code}`);
+    await runAsync('DELETE FROM Chemical WHERE ChemicalID = ?', [req.params.id]);
+    await logAudit(null, 'DELETE', 'Chemical', req.params.id, `Deleted chemical ${row.Code}`);
     res.json({ deleted: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -10919,7 +10936,7 @@ app.delete('/api/chemicals/:id', adminAuth, (req, res) => {
 });
 
 // POST /api/chemicals/:id/sds - Upload SDS PDF
-app.post('/api/chemicals/:id/sds', adminAuth, pdfUpload.single('file'), (req, res) => {
+app.post('/api/chemicals/:id/sds', adminAuth, pdfUpload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
     const ext = req.file.originalname.toLowerCase().endsWith('.pdf') ? '.pdf' : '';
@@ -10927,9 +10944,9 @@ app.post('/api/chemicals/:id/sds', adminAuth, pdfUpload.single('file'), (req, re
     const destPath = join(TEST_DOCS_DIR, filename);
     renameSync(req.file.path, destPath);
     const relPath = `/uploads/${filename}`;
-    run('UPDATE Chemical SET SDSFileName=?, SDSPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
+    await runAsync('UPDATE Chemical SET SDSFileName=?, SDSPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
       [req.file.originalname, relPath, req.params.id]);
-    logAudit(null, 'UPLOAD_SDS', 'Chemical', req.params.id, `Uploaded SDS: ${req.file.originalname}`);
+    await logAudit(null, 'UPLOAD_SDS', 'Chemical', req.params.id, `Uploaded SDS: ${req.file.originalname}`);
     res.json({ filename: req.file.originalname, path: relPath });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -10937,7 +10954,7 @@ app.post('/api/chemicals/:id/sds', adminAuth, pdfUpload.single('file'), (req, re
 });
 
 // POST /api/chemicals/:id/photo - Upload photo
-app.post('/api/chemicals/:id/photo', adminAuth, pdfUpload.single('file'), (req, res) => {
+app.post('/api/chemicals/:id/photo', adminAuth, pdfUpload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
     const ext = extname(req.file.originalname) || '.jpg';
@@ -10945,9 +10962,9 @@ app.post('/api/chemicals/:id/photo', adminAuth, pdfUpload.single('file'), (req, 
     const destPath = join(TEST_DOCS_DIR, filename);
     renameSync(req.file.path, destPath);
     const relPath = `/uploads/${filename}`;
-    run('UPDATE Chemical SET PhotoFileName=?, PhotoPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
+    await runAsync('UPDATE Chemical SET PhotoFileName=?, PhotoPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
       [req.file.originalname, relPath, req.params.id]);
-    logAudit(null, 'UPLOAD_PHOTO', 'Chemical', req.params.id, `Uploaded photo: ${req.file.originalname}`);
+    await logAudit(null, 'UPLOAD_PHOTO', 'Chemical', req.params.id, `Uploaded photo: ${req.file.originalname}`);
     res.json({ filename: req.file.originalname, path: relPath });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -10956,12 +10973,12 @@ app.post('/api/chemicals/:id/photo', adminAuth, pdfUpload.single('file'), (req, 
 
 // POST /api/chemicals/bulk-upload - Bulk upload SDS PDFs / photos matched by chemical code
 // Filenames should start with the chemical Code (e.g. "HC001.pdf" or "HC001 - product.pdf")
-app.post('/api/chemicals/bulk-upload', adminAuth, pdfUpload.array('files', 200), (req, res) => {
+app.post('/api/chemicals/bulk-upload', adminAuth, pdfUpload.array('files', 200), async (req, res) => {
   try {
     const files = req.files || [];
     if (!files.length) return res.status(400).json({ error: 'No files uploaded' });
 
-    const chemicals = query('SELECT ChemicalID, Code FROM Chemical');
+    const chemicals = await queryAsync('SELECT ChemicalID, Code FROM Chemical');
     const byCode = new Map(chemicals.map(c => [String(c.Code).toLowerCase(), c]));
 
     const results = [];
@@ -10981,13 +10998,13 @@ app.post('/api/chemicals/bulk-upload', adminAuth, pdfUpload.array('files', 200),
       renameSync(file.path, join(TEST_DOCS_DIR, filename));
       const relPath = `/uploads/${filename}`;
       if (isPdf) {
-        run('UPDATE Chemical SET SDSFileName=?, SDSPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
+        await runAsync('UPDATE Chemical SET SDSFileName=?, SDSPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
           [file.originalname, relPath, chem.ChemicalID]);
       } else {
-        run('UPDATE Chemical SET PhotoFileName=?, PhotoPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
+        await runAsync('UPDATE Chemical SET PhotoFileName=?, PhotoPath=?, UpdatedAt=CURRENT_TIMESTAMP WHERE ChemicalID=?',
           [file.originalname, relPath, chem.ChemicalID]);
       }
-      logAudit(null, isPdf ? 'UPLOAD_SDS' : 'UPLOAD_PHOTO', 'Chemical', chem.ChemicalID,
+      await logAudit(null, isPdf ? 'UPLOAD_SDS' : 'UPLOAD_PHOTO', 'Chemical', chem.ChemicalID,
         `Bulk uploaded ${file.originalname} for ${chem.Code}`);
       results.push({ file: file.originalname, status: 'uploaded', chemical: chem.Code, type: isPdf ? 'sds' : 'photo' });
     }
@@ -11003,13 +11020,13 @@ app.post('/api/chemicals/bulk-upload', adminAuth, pdfUpload.array('files', 200),
 });
 
 // GET /api/chemicals/reports/summary - Summary statistics
-app.get('/api/chemicals/reports/summary', (req, res) => {
+app.get('/api/chemicals/reports/summary', async (req, res) => {
   try {
-    const total = queryOne('SELECT COUNT(*) as count FROM Chemical')?.count || 0;
-    const byLocation = query('SELECT Location, COUNT(*) as count FROM Chemical GROUP BY Location');
-    const byDGClass = query('SELECT DGClass, COUNT(*) as count FROM Chemical GROUP BY DGClass');
-    const byStatus = query('SELECT Status, COUNT(*) as count FROM Chemical GROUP BY Status');
-    const overdue = queryOne(`SELECT COUNT(*) as count FROM Chemical WHERE SDSReviewDue < date('now') AND Status = 'Active'`)?.count || 0;
+    const total = (await queryOneAsync('SELECT COUNT(*) as count FROM Chemical'))?.count || 0;
+    const byLocation = await queryAsync('SELECT Location, COUNT(*) as count FROM Chemical GROUP BY Location');
+    const byDGClass = await queryAsync('SELECT DGClass, COUNT(*) as count FROM Chemical GROUP BY DGClass');
+    const byStatus = await queryAsync('SELECT Status, COUNT(*) as count FROM Chemical GROUP BY Status');
+    const overdue = (await queryOneAsync(`SELECT COUNT(*) as count FROM Chemical WHERE SDSReviewDue < date('now') AND Status = 'Active'`))?.count || 0;
     res.json({ total, byLocation, byDGClass, byStatus, overdue });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -11017,9 +11034,9 @@ app.get('/api/chemicals/reports/summary', (req, res) => {
 });
 
 // GET /api/chemicals/filters/locations - Get unique locations
-app.get('/api/chemicals/filters/locations', (req, res) => {
+app.get('/api/chemicals/filters/locations', async (req, res) => {
   try {
-    const rows = query('SELECT DISTINCT Location FROM Chemical WHERE Location IS NOT NULL ORDER BY Location');
+    const rows = await queryAsync('SELECT DISTINCT Location FROM Chemical WHERE Location IS NOT NULL ORDER BY Location');
     res.json(rows.map(r => r.Location));
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -11027,9 +11044,9 @@ app.get('/api/chemicals/filters/locations', (req, res) => {
 });
 
 // GET /api/chemicals/filters/dgclasses - Get unique DG classes
-app.get('/api/chemicals/filters/dgclasses', (req, res) => {
+app.get('/api/chemicals/filters/dgclasses', async (req, res) => {
   try {
-    const rows = query('SELECT DISTINCT DGClass FROM Chemical WHERE DGClass IS NOT NULL ORDER BY DGClass');
+    const rows = await queryAsync('SELECT DISTINCT DGClass FROM Chemical WHERE DGClass IS NOT NULL ORDER BY DGClass');
     res.json(rows.map(r => r.DGClass));
   } catch (err) {
     res.status(500).json({ error: err.message });
